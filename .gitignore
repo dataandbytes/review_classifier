@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Real review text and model output stay local: their source and
+# licence have not been confirmed. Only synthetic samples are tracked.
+/*.csv
+/*.json
+
+# Secrets
+.env
