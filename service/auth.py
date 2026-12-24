@@ -48,6 +48,14 @@ class TokenVerifier:
         return User(claims["sub"], frozenset(r for r in granted if r in ROLES))
 
 
+def browser_sign_in() -> dict | None:
+    """Settings for the review page, or None if it is switched off. None of these are secret."""
+    if not os.environ.get("OIDC_CLIENT_ID"):
+        return None
+    return {"client_id": required("OIDC_CLIENT_ID"), "authorize_url": https_url("OIDC_AUTHORIZE_URL"),
+            "token_url": https_url("OIDC_TOKEN_URL"), "scope": os.environ.get("OIDC_SCOPES") or "openid"}
+
+
 def _unauthorized() -> HTTPException:
     return HTTPException(401, "Sign in with a valid token", {"WWW-Authenticate": "Bearer"})
 

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Review queue</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" type="module"></script>
+</head>
+<body>
+  <header>
+    <h1>Review queue</h1>
+    <p id="count" role="status"></p>
+    <div id="account" hidden><span id="who"></span> <button id="sign-out" class="quiet">Sign out</button></div>
+  </header>
+
+  <main id="message" hidden>
+    <h2 id="message-title"></h2>
+    <p id="message-text"></p>
+    <button id="message-action" class="primary"></button>
+  </main>
+
+  <div id="workspace" hidden>
+    <nav aria-label="Waiting for review">
+      <div id="filters" role="group" aria-label="Filter by reason"></div>
+      <ul id="list"></ul>
+      <p id="list-note"></p>
+    </nav>
+    <main id="detail" tabindex="-1">
+      <button id="back" class="quiet">Back to list</button>
+      <p id="decided" class="notice" hidden></p>
+      <article>
+        <p id="meta"></p>
+        <h2 id="title"></h2>
+        <p id="text"></p>
+      </article>
+      <form id="form">
+        <h3>Are these labels right?</h3>
+        <p id="reasons"></p>
+        <div id="fields"></div>
+        <div id="why" hidden>
+          <label for="reason">Why are you changing this?</label>
+          <textarea id="reason" rows="2" maxlength="2000"></textarea>
+        </div>
+        <p id="error" role="alert"></p>
+        <div class="actions">
+          <button id="submit" class="primary"></button>
+          <button id="reset" type="button" class="quiet" hidden>Undo changes</button>
+        </div>
+      </form>
+      <details>
+        <summary>How the labels were chosen</summary>
+        <p id="reasoning"></p>
+        <ul id="overrides"></ul>
+      </details>
+    </main>
+  </div>
+  <div id="toast" role="status" hidden><span id="toast-text"></span> <button id="toast-action" class="quiet">Change it</button></div>
+  <noscript>This page needs JavaScript.</noscript>
+</body>
+</html>

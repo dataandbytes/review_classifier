@@ -4,11 +4,13 @@ import logging
 import os
 import time
 import uuid
+from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from prometheus_client import REGISTRY, start_http_server
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from sqlalchemy import text
@@ -18,7 +20,7 @@ from governance import AlreadyDecided, GovernanceError, NotFound, make_engine
 from privacy import redact
 from profiles import available_profiles
 from reviews import prepare
-from service.auth import TokenVerifier, User, needs
+from service.auth import TokenVerifier, User, browser_sign_in, current_user, needs
 from service.jobs import Conflict, Jobs
 from service.logs import log, setup_logging
 from service.metrics import LATENCY, REQUESTS, DatabaseCollector
@@ -27,6 +29,7 @@ from service.settings import database_url, number
 logger = logging.getLogger("api")
 MAX_REVIEWS = 1000
 MAX_BODY_BYTES = 5_000_000
+WEB = Path(__file__).parent / "web"
 
 
 class Strict(BaseModel):
@@ -87,6 +90,37 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
+def add_review_page(app: FastAPI, sign_in: dict):
+    """A static page. It holds no data: everything it shows comes from /v1 with the reviewer's own token."""
+    token_host = urlsplit(sign_in["token_url"])
+    page_headers = {
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                                   f"connect-src 'self' {token_host.scheme}://{token_host.netloc}; "
+                                   "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "Referrer-Policy": "no-referrer",
+    }
+
+    @app.get("/", include_in_schema=False)
+    def home():
+        return RedirectResponse("/review/")
+
+    @app.get("/review/", include_in_schema=False)
+    def page():
+        return FileResponse(WEB / "index.html", headers=page_headers)
+
+    @app.get("/review/config", include_in_schema=False)
+    def config():
+        return sign_in
+
+    @app.get("/review/app.js", include_in_schema=False)
+    def script():
+        return FileResponse(WEB / "app.js", media_type="text/javascript")
+
+    @app.get("/review/style.css", include_in_schema=False)
+    def style():
+        return FileResponse(WEB / "style.css", media_type="text/css")
+
+
 def create_app(engine, verifier) -> FastAPI:
     docs = os.environ.get("ENABLE_DOCS") == "true"
     app = FastAPI(title="Review defect classifier", version="1", docs_url="/docs" if docs else None,
@@ -104,6 +138,7 @@ def create_app(engine, verifier) -> FastAPI:
             status = response.status_code
             response.headers["X-Request-ID"] = request_id
             response.headers["Cache-Control"] = "no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
             return response
         finally:
             took = time.perf_counter() - start
@@ -146,6 +181,13 @@ def create_app(engine, verifier) -> FastAPI:
             conn.execute(text("SELECT 1 FROM jobs LIMIT 1"))
         return {"status": "ready"}
 
+    if sign_in := browser_sign_in():
+        add_review_page(app, sign_in)
+
+    @app.get("/v1/me")
+    def me(user: Annotated[User, Depends(current_user)]):
+        return {"user": user.subject, "roles": sorted(user.roles)}
+
     @app.post("/v1/jobs", status_code=202)
     def submit(body: JobIn, response: Response, user: Annotated[User, Depends(needs("submitter"))],
                idempotency_key: Annotated[str | None, Header(max_length=200)] = None):
@@ -175,7 +217,7 @@ def create_app(engine, verifier) -> FastAPI:
     @app.get("/v1/queue")
     def list_queue(user: Annotated[User, Depends(needs("reviewer"))], after: Annotated[int, Query(ge=0)] = 0,
                    limit: Annotated[int, Query(ge=1, le=200)] = 50):
-        return {"items": store.items(pending_only=True, after=after, limit=limit)}
+        return {"pending": store.pending_count(), "items": store.items(pending_only=True, after=after, limit=limit)}
 
     @app.get("/v1/queue/{item_id}")
     def get_item(item_id: int, user: Annotated[User, Depends(needs("reviewer"))]):

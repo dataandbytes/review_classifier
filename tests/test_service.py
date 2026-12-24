@@ -100,7 +100,7 @@ def test_bad_tokens_are_refused(api, name):
 
 def test_every_v1_route_needs_a_token(api):
     routes = [(m, r.path) for r in api.client.app.routes if r.path.startswith("/v1") for m in r.methods]
-    assert len(routes) == 8
+    assert len(routes) == 9
     for method, path in routes:
         url = path.replace("{job_id}", "x").replace("{item_id}", "1")
         assert api.client.request(method, url, json={}).status_code == 401, path
@@ -343,6 +343,38 @@ def test_metrics(api):
     for line in ("human_review_pending 1.0", 'review_results{llm_status="ok"} 2.0', "bedrock_tokens_input 20.0",
                  'human_decisions{decision="confirmed",sampled="false"} 1.0', "review_task_oldest_seconds 0.0"):
         assert line in out
+
+
+# --- the review page ---------------------------------------------------------
+
+def test_review_page_is_off_unless_configured(api):
+    assert api.client.get("/review/").status_code == 404
+
+
+def test_review_page(api, monkeypatch):
+    monkeypatch.setenv("OIDC_CLIENT_ID", "page")
+    monkeypatch.setenv("OIDC_AUTHORIZE_URL", "https://login.example.com/authorize")
+    monkeypatch.setenv("OIDC_TOKEN_URL", "https://token.example.com/token")
+    client = TestClient(create_app(api.engine, TokenVerifier()))
+    page = client.get("/")
+    assert page.url.path == "/review/" and page.status_code == 200
+    policy = page.headers["content-security-policy"]
+    assert "connect-src 'self' https://token.example.com;" in policy and "unsafe" not in policy
+    assert "<script>" not in page.text and "style=" not in page.text  # the policy would block these
+    assert client.get("/review/app.js").headers["content-type"].startswith("text/javascript")
+    assert client.get("/review/style.css").headers["content-type"].startswith("text/css")
+    assert client.get("/review/config").json()["client_id"] == "page"
+    monkeypatch.setenv("OIDC_TOKEN_URL", "http://token.example.com/token")
+    with pytest.raises(SettingsError, match="https"):
+        create_app(api.engine, TokenVerifier())
+
+
+def test_me_and_the_queue_total(api):
+    assert api("GET", "/v1/me", "reviewer", "made-up").json() == {"user": "user-1", "roles": ["reviewer"]}
+    submit(api, *[{**REVIEW, "id": f"R{i}"} for i in range(3)])
+    run_all(worker(api.engine))
+    page = api("GET", "/v1/queue?limit=1", "reviewer").json()
+    assert page["pending"] == 3 and len(page["items"]) == 1
 
 
 def test_health(api):

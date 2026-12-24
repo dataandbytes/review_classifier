@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import (
     Column, Connection, Engine, Index, Integer, MetaData, String, Table, Text, UniqueConstraint,
-    create_engine, delete, event, insert, select, text, update,
+    create_engine, delete, event, func, insert, select, text, update,
 )
 
 DEFAULT_DB = os.environ.get("GOVERNANCE_DB", "governance.db")
@@ -221,6 +221,10 @@ class Store:
             query = query.where(queue.c.decided_seq.is_(None))
         with self.engine.begin() as conn:
             return self._items(conn, query)
+
+    def pending_count(self) -> int:
+        with self.engine.begin() as conn:
+            return conn.execute(select(func.count()).select_from(queue).where(queue.c.decided_seq.is_(None))).scalar_one()
 
     def item(self, item_id: int, conn: Connection | None = None) -> dict:
         if conn is None:

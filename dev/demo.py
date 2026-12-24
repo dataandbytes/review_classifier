@@ -62,7 +62,8 @@ expect("job", state["status"], "finished")
 expect("outcomes (one was throttled, then retried)", state["llm_status_counts"], {"ok": len(reviews)})
 print(f"     took {time.time() - start:.0f}s, {state['waiting_for_review']} waiting for a person")
 
-item = call("GET", f"{API}/v1/queue?limit=1", raj)[1]["items"][0]
+waiting = call("GET", f"{API}/v1/queue?limit=200", raj)[1]["items"]
+item = next(i for i in waiting if i["run_id"] == job["job_id"] and i["result"]["severity"] != "Critical")
 decide = f"{API}/v1/queue/{item['item_id']}/decision"
 change = {"changes": {"severity": "Critical"}, "reason": "The model missed a hazard"}
 expect("reviewer overrides a label", call("POST", decide, raj, change)[1]["decision"], "overridden")
@@ -73,3 +74,4 @@ expect("its text is gone", call("GET", f"{url}/results?offset={len(reviews) - 1}
 audit = call("GET", f"{API}/v1/audit/verify", eve)[1]
 expect("audit log is intact", audit["intact"], True)
 print(f"     {audit['entries']} entries, latest hash {audit['latest_hash']}")
+print("\nNow review the rest yourself: http://127.0.0.1:18080 (sign in as raj)")
