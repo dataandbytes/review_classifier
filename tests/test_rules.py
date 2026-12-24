@@ -77,5 +77,5 @@ def test_synthetic_labels_are_valid():
     assert set(df.expected_issue_type) <= set(profile.issue_types)
     assert set(df.expected_component) <= set(profile.components)
     reviews, skipped = load_reviews(path)
-    assert (len(reviews), skipped) == (50, 0)
+    assert (len(reviews), skipped) == (100, 0)
     assert not any(k.startswith("expected") for r in reviews for k in r)

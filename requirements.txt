@@ -8,12 +8,16 @@ charset-normalizer==3.5.3
     # via requests
 colorama==0.4.6 ; sys_platform == 'win32'
     # via tqdm
+et-xmlfile==2.0.0
+    # via openpyxl
 idna==3.22
     # via requests
 numpy==2.4.6 ; python_full_version < '3.12'
     # via pandas
 numpy==2.5.5 ; python_full_version >= '3.12'
     # via pandas
+openpyxl==3.1.5
+    # via -r requirements.in
 pandas==3.0.3
     # via -r requirements.in
 pydantic==2.13.5

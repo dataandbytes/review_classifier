@@ -2,7 +2,7 @@
 
 Turns product reviews into structured defect signals: what broke, which part, how severe it was, and whether property was damaged. It runs on your own machine with a local LLM through [Ollama](https://ollama.com), cross-checked by keyword rules.
 
-**Status: prototype.** It is a set of command-line scripts. Its accuracy has not been measured, so do not use the output for safety decisions without human review.
+**Status: prototype.** It is a set of command-line scripts. Its accuracy on real reviews has not been measured, so do not use the output for safety decisions without human review.
 
 ## How it works
 
@@ -27,7 +27,7 @@ ollama pull phi4
 
 ## Try it
 
-The repository includes 50 synthetic reviews for **Quillmere Kitchen**, an invented air fryer company. See [samples/README.md](samples/README.md).
+The repository includes 100 synthetic reviews for **Quillmere Kitchen**, an invented air fryer company. See [samples/README.md](samples/README.md).
 
 ```bash
 # Rules only, no model needed
@@ -76,10 +76,15 @@ Other fields worth knowing:
 
 Copy a file in `profiles/` and edit its issue types, components, keywords and patterns. The prompt, the output schema and the rules all follow the profile. No code changes are needed.
 
+## Evaluation
+
+`evaluate.py` makes blind labelling workbooks for two people, measures their agreement, and compares rules, LLM and hybrid. See [evaluation/README.md](evaluation/README.md) for the steps, the first results and why they are not proof of accuracy.
+
 ## Known limits
 
-- **Accuracy is unknown.** There is no human-labelled test set yet. Agreement with star ratings is not accuracy, because the model sees the rating.
-- **The rules are crude.** They miss sarcasm and unusual wording, and words such as "fit" or "slow" can trigger an issue in a positive review. In hybrid mode, enough keyword hits can override a correct "No Issue" from the LLM: "I expected cheap plastic but it is solid" does. Whether hybrid mode beats the LLM alone has not been tested.
+- **Accuracy on real reviews is unknown.** So far it has only been scored on synthetic reviews against their author's labels. Agreement with star ratings is not accuracy, because the model sees the rating.
+- **The rules are crude.** They miss sarcasm and unusual wording, and words such as "fit" or "slow" can trigger an issue in a positive review. In hybrid mode, enough keyword hits can override a correct "No Issue" from the LLM: "I expected cheap plastic but it is solid" does. In the one synthetic test so far, hybrid mode did no better than the LLM alone.
+- **Critical cases are missed.** In that test the LLM rated 11 of 16 Critical cases as Critical.
 - **Results can vary between runs.** The same model can label the same review differently.
 - **One main issue per review.** The other faults in a review are not reported by the classifier.
 - **Prompt injection is not fully prevented.** The schema limits what a malicious review can change to valid labels, but it could still pick the wrong ones.
