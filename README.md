@@ -130,5 +130,3 @@ uv pip compile --universal --python-version 3.11 -c requirements.txt requirement
 ```
 
 ## Data and licence
-
-Real review files are excluded from Git because their source and usage rights have not been confirmed. No licence file has been added yet.
