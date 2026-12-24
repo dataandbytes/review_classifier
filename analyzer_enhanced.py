@@ -1,516 +1,294 @@
 #!/usr/bin/env python3
 """
-Amazon Review Analyzer - Enhanced Version
-Multi-dimensional classification with detailed issue tracking
+Rule-based review analyzer.
+
+Finds issues with the keywords and patterns in a product profile. It runs
+without a model, and the classifier uses it to cross-check the LLM.
 """
 
 import re
 import json
 import argparse
-from pathlib import Path
 from datetime import datetime
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, asdict, field
 from typing import List, Optional
-import pandas as pd
 
-from config import parse_rating, parse_date, RATING_SENTIMENT_MAP
+from config import DEFAULT_PROFILE, NO_ISSUE, WHOLE_UNIT
+from profiles import Profile, available_profiles, load_profile
+from reviews import load_reviews, use_utf8_output
 
+DAMAGE_WORDS = r"(?:damag\w*|ruin\w*|destroy\w*|warp\w*|scorch\w*|melted|burn(?:ed|t) a hole|rot|rotted|rotten|mou?ld|mou?ldy)"
+PROPERTY_WORDS = (r"(?:floors?|flooring|subfloor|cabinets?|cupboards?|counter(?:top)?s?|worktops?|walls?|ceilings?|"
+                  r"kitchen|house|home|basement|downstairs|carpets?|hardwood|laminate|drywall|backsplash|outlet)")
+LARGE_COST = r"\$\s?(?:\d{1,3}(?:,\d{3})+|\d{4,})"
 
-# =============================================================================
-# ENHANCED TAXONOMY - Hierarchical Issue Classification
-# =============================================================================
-
-# Level 1: Primary Categories
-PRIMARY_CATEGORIES = {
-    "Product Defect": "Physical defects, manufacturing issues, material failures",
-    "Performance Issue": "Functional problems affecting product operation",
-    "Design Flaw": "Inherent design problems causing usability issues",
-    "Installation Problem": "Issues during setup or installation",
-    "Maintenance Issue": "Problems with upkeep, replacement, or servicing",
-    "Customer Service": "Support, warranty, and communication issues",
-    "Value Assessment": "Price, worth, and cost-related feedback",
-    "Positive Experience": "Satisfaction and praise"
-}
-
-# Level 2: Issue Types (what kind of problem)
-ISSUE_TYPES = {
-    "Leak": {
-        "keywords": ["leak", "leaking", "leaked", "drip", "dripping", "seep", "spray", "spraying"],
-        "patterns": [r"water (everywhere|damage)", r"flood(ed|ing)?", r"wet (floor|cabinet)"]
-    },
-    "Crack/Break": {
-        "keywords": ["crack", "cracked", "broke", "broken", "split", "shattered", "snapped"],
-        "patterns": [r"(crack|broke|split) (in|on|at)", r"fell apart"]
-    },
-    "Clog/Blockage": {
-        "keywords": ["clog", "clogged", "blocked", "blockage", "stuck", "jammed"],
-        "patterns": [r"(no|low|slow) (water )?flow", r"won't (flow|drain)"]
-    },
-    "Pressure Issue": {
-        "keywords": ["pressure", "flow", "slow", "weak", "trickle"],
-        "patterns": [r"(low|no|weak|lost) pressure", r"flow (stopped|reduced|slow)"]
-    },
-    "Fit/Compatibility": {
-        "keywords": ["fit", "doesn't fit", "wrong size", "incompatible", "mismatch"],
-        "patterns": [r"(doesn't|won't|does not) fit", r"wrong (size|model|part)"]
-    },
-    "Wear/Degradation": {
-        "keywords": ["worn", "degraded", "deteriorated", "aged", "corroded", "rust"],
-        "patterns": [r"(wore|worn) out", r"after (\d+) (year|month)"]
-    },
-    "Assembly Difficulty": {
-        "keywords": ["difficult", "hard", "impossible", "struggle", "frustrating"],
-        "patterns": [r"(hard|difficult|impossible) to (install|assemble|replace|remove)"]
-    },
-    "Missing/Wrong Part": {
-        "keywords": ["missing", "wrong part", "incomplete", "not included"],
-        "patterns": [r"missing (part|piece|component)", r"wrong (part|item)"]
-    },
-    "Quality Concern": {
-        "keywords": ["cheap", "flimsy", "poor quality", "thin", "weak material"],
-        "patterns": [r"(cheap|flimsy|poor) (plastic|material|quality)", r"feels? cheap"]
-    },
-    "No Issue": {
-        "keywords": ["works great", "perfect", "excellent", "no problems", "love it"],
-        "patterns": [r"no (issues|problems|complaints)", r"works (great|perfectly|well)"]
-    }
-}
-
-# Level 3: Components (what part is affected)
-COMPONENTS = {
-    "O-Ring/Seal": {
-        "keywords": ["o-ring", "o ring", "oring", "seal", "gasket", "washer", "rubber ring"],
-        "patterns": [r"o[- ]?ring", r"rubber (seal|ring|gasket)"]
-    },
-    "Filter/Cartridge": {
-        "keywords": ["filter", "cartridge", "element", "replacement filter"],
-        "patterns": [r"filter (cartridge|element|housing)", r"(red|blue|white) filter"]
-    },
-    "Housing/Canister": {
-        "keywords": ["housing", "canister", "casing", "shell", "container", "tube"],
-        "patterns": [r"(filter |cartridge )?(housing|canister|casing)", r"plastic (housing|tube)"]
-    },
-    "Faucet/Spout": {
-        "keywords": ["faucet", "spout", "tap", "dispenser", "nozzle"],
-        "patterns": [r"(faucet|spout|tap) (leak|broke|crack)"]
-    },
-    "Connection/Fitting": {
-        "keywords": ["connection", "fitting", "connector", "joint", "coupling", "adapter"],
-        "patterns": [r"(brass |plastic )?(fitting|connector|connection)", r"where .* connects"]
-    },
-    "Tubing/Hose": {
-        "keywords": ["tubing", "tube", "hose", "line", "pipe"],
-        "patterns": [r"(water |supply )?(line|tube|hose|tubing)"]
-    },
-    "Valve": {
-        "keywords": ["valve", "shutoff", "shut-off", "on/off"],
-        "patterns": [r"(shut[- ]?off |water )?valve"]
-    },
-    "Mounting/Bracket": {
-        "keywords": ["mount", "mounting", "bracket", "hardware", "screws"],
-        "patterns": [r"(wall |under sink )?mount", r"mounting (bracket|hardware)"]
-    },
-    "System/Unit": {
-        "keywords": ["system", "unit", "whole thing", "entire", "product"],
-        "patterns": [r"(whole|entire) (system|unit|thing)", r"the (system|unit|product)"]
-    },
-    "Instructions/Manual": {
-        "keywords": ["instructions", "manual", "directions", "guide"],
-        "patterns": [r"instruction(s)? (unclear|confusing|wrong)"]
-    }
-}
-
-# Level 4: Root Causes
-ROOT_CAUSES = {
+ROOT_CAUSE_RULES = {
     "Manufacturing Defect": {
         "keywords": ["defect", "defective", "factory", "out of box", "DOA"],
-        "patterns": [r"(manufacturing |factory )?defect", r"arrived (broken|defective|damaged)"]
+        "patterns": [r"(manufacturing |factory )?defect", r"arrived (broken|defective|damaged)"],
     },
     "Material Failure": {
         "keywords": ["plastic cracked", "material failed", "cheap plastic", "thin material"],
-        "patterns": [r"(plastic|material) (crack|fail|broke)", r"(cheap|thin|weak) (plastic|material)"]
+        "patterns": [r"(plastic|material) (crack|fail|broke)", r"(cheap|thin|weak) (plastic|material)"],
     },
     "Design Problem": {
         "keywords": ["design flaw", "poorly designed", "bad design", "design issue"],
-        "patterns": [r"(design|engineering) (flaw|problem|issue)", r"(poorly|badly) designed"]
+        "patterns": [r"(design|engineering) (flaw|problem|issue)", r"(poorly|badly) designed"],
     },
     "Normal Wear": {
         "keywords": ["wear and tear", "wore out", "after years", "over time", "eventually"],
-        "patterns": [r"after (\d+) (year|month)", r"(normal |expected )?wear"]
+        "patterns": [r"after (\d+) (year|month)", r"(normal |expected )?wear"],
     },
     "Installation Error": {
         "keywords": ["installed wrong", "user error", "my fault", "didn't follow"],
-        "patterns": [r"(my |user |installation )?(error|mistake|fault)"]
+        "patterns": [r"(my |user |installation )(error|mistake|fault)"],
     },
     "Compatibility Issue": {
-        "keywords": ["not compatible", "wrong model", "doesn't match", "different version"],
-        "patterns": [r"(not |in)?compatible", r"wrong (model|version|type)"]
+        "keywords": ["not compatible", "incompatible", "wrong model", "doesn't match", "different version"],
+        "patterns": [r"wrong (model|version|type)"],
     },
-    "Unknown": {
-        "keywords": [],
-        "patterns": []
-    }
 }
 
-# Severity Indicators
-SEVERITY_INDICATORS = {
+SEVERITY_RULES = {
     "Critical": {
-        "keywords": ["flooded", "ruined", "destroyed", "thousands", "insurance", "disaster"],
-        "patterns": [r"flood(ed)? (my |the )?(house|kitchen|floor)", r"\$\d{4,}", r"water damage"]
+        "keywords": ["flooded", "ruined", "destroyed", "thousands", "insurance", "disaster",
+                     "flames", "injury", "injured", "electric shock", "urgent care", "fire department"],
+        "patterns": [r"flood(ed)? (my |the )?(house|kitchen|floor)", r"(water|fire|smoke) damage", r"caught fire",
+                     rf"{LARGE_COST}[^.!?]{{0,40}}(damage|repair)", rf"(damage|repair)[^.!?]{{0,60}}{LARGE_COST}"],
     },
     "Major": {
         "keywords": ["leaked", "damaged", "broken", "doesn't work", "failed", "unusable"],
-        "patterns": [r"(doesn't|won't|stopped) work", r"had to replace", r"(cabinet|floor) damage"]
+        "patterns": [r"(doesn't|won't|stopped) work", r"had to replace", r"(cabinet|floor) damage"],
     },
     "Minor": {
         "keywords": ["annoying", "inconvenient", "frustrating", "difficult", "tricky"],
-        "patterns": [r"(minor|small) (issue|problem|leak)", r"bit (difficult|annoying)"]
+        "patterns": [r"(minor|small) (issue|problem|leak)", r"bit (difficult|annoying)"],
     },
     "None": {
         "keywords": ["perfect", "great", "excellent", "no issues", "works well"],
-        "patterns": [r"no (issues|problems)", r"works (great|perfectly)"]
-    }
+        "patterns": [r"no (issues|problems)", r"works (great|perfectly)"],
+    },
 }
+
+PROPERTY_DAMAGE_RULES = {
+    "keywords": ["insurance", "property damage"],
+    "patterns": [r"flood(ed|ing|s)?\b", r"(water|smoke|fire) damage",
+                 rf"{DAMAGE_WORDS}\b[^.!?]{{0,60}}\b{PROPERTY_WORDS}\b",
+                 rf"{PROPERTY_WORDS}\b[^.!?]{{0,60}}\b{DAMAGE_WORDS}\b"],
+}
+
+POSITIVE_WORDS = ["love", "great", "excellent", "perfect", "amazing", "best", "recommend",
+                  "happy", "satisfied", "fantastic", "wonderful", "easy", "works well"]
+NEGATIVE_WORDS = ["terrible", "horrible", "awful", "worst", "hate", "disappointed",
+                  "frustrating", "avoid", "waste", "regret", "disaster", "nightmare",
+                  "leaked", "flooded", "broke", "failed", "useless", "defective"]
 
 
 # =============================================================================
-# ENHANCED ANALYSIS RESULT
+# MATCHING
+# =============================================================================
+
+# Only these words may sit between a negator and the term it cancels. The list is
+# short on purpose: "couldn't stop the leak" must still count as a leak.
+_NEGATORS = (r"(?:not|no|never|without|zero|nor|neither|nothing|none|cannot|"
+             r"(?:do|does|did|is|are|was|were|has|have|had|wo|would|ca|could|should|ai)n'?t)")
+_FILLERS = (r"(?:a|an|any|single|more|major|real|strange|bad|signs?|of|had|have|has|having|been|"
+            r"ever|once|even|yet|\w+\s+or)")
+_NEGATED = re.compile(rf"(?<!\w){_NEGATORS}(?:\s+{_FILLERS})*\s+$", re.IGNORECASE)
+_FREE = re.compile(r"[- ]free\b", re.IGNORECASE)
+
+
+def straighten(text: str) -> str:
+    return text.replace("\u2019", "'").replace("\u2018", "'")
+
+
+def is_negated(text: str, start: int, end: int) -> bool:
+    """True for 'no leaks', 'never had a leak', 'not a single drip', 'leak-free'."""
+    return bool(_NEGATED.search(text[max(0, start - 60):start]) or _FREE.match(text[end:]))
+
+
+def word_regex(word: str, inflect: bool = True) -> re.Pattern:
+    """Match whole words, so 'line' does not match 'online'."""
+    endings = "s|es|d|ed|ing|y" if inflect else "s"
+    return re.compile(rf"(?<!\w){re.escape(word)}(?:{endings})?(?!\w)", re.IGNORECASE)
+
+
+def compile_rule(rule: dict, inflect: bool = True) -> list[tuple[str, float, re.Pattern]]:
+    return ([("keyword", 1.0, word_regex(k, inflect)) for k in rule.get("keywords", [])]
+            + [("pattern", 2.0, re.compile(rf"(?<!\w)(?:{p})", re.IGNORECASE)) for p in rule.get("patterns", [])])
+
+
+def score_rule(text: str, compiled: list) -> tuple[float, list[str]]:
+    """Add up every matcher with at least one hit that is not negated."""
+    score, evidence = 0.0, []
+    for kind, weight, regex in compiled:
+        hit = next((m for m in regex.finditer(text) if not is_negated(text, *m.span())), None)
+        if hit:
+            score += weight
+            evidence.append(f"{kind}: {hit.group()}")
+    return score, evidence
+
+
+# =============================================================================
+# RESULTS
 # =============================================================================
 
 @dataclass
 class DetailedIssue:
-    """Detailed issue identification."""
     issue_type: str
     component: str
     root_cause: str
     severity: str
-    confidence: float
+    confidence: float  # keyword score scaled to 0-1; not a probability
     evidence: List[str] = field(default_factory=list)
-    
-    def to_dict(self):
-        return asdict(self)
 
 
-@dataclass 
+@dataclass
 class EnhancedAnalysisResult:
-    """Enhanced analysis result with detailed issue tracking."""
     review_id: str
     title: str
     text: str
-    rating: float
+    rating: Optional[float]
     date: str
-    
-    # Primary classification
     primary_category: str
     sentiment: str
     sentiment_score: float
-    
-    # Detailed issues (can have multiple)
     issues: List[DetailedIssue]
-    
-    # Aggregated fields for filtering
     main_issue_type: str
     main_component: str
     main_root_cause: str
     severity: str
-    
-    # Additional metadata
-    aspects: List[str]
     key_phrases: List[str]
     word_count: int
     has_property_damage: bool
     mentions_warranty: bool
     would_recommend: Optional[bool]
-    
+
     def to_dict(self):
-        result = asdict(self)
-        result['issues'] = [i.to_dict() if hasattr(i, 'to_dict') else i for i in self.issues]
-        return result
-    
+        return asdict(self)
+
     @property
     def issue_summary(self) -> str:
-        """Generate human-readable issue summary."""
-        if not self.issues or self.main_issue_type == "No Issue":
+        if self.main_issue_type == NO_ISSUE:
             return "No issues reported"
-        
-        parts = []
-        if self.main_component != "System/Unit":
-            parts.append(self.main_component)
+        parts = [] if self.main_component == WHOLE_UNIT else [self.main_component]
         parts.append(self.main_issue_type.lower())
-        
         if self.main_root_cause != "Unknown":
             parts.append(f"({self.main_root_cause.lower()})")
-        
-        return " ".join(parts).capitalize()
+        return " ".join(parts)
 
 
 # =============================================================================
-# ENHANCED ANALYZER
+# ANALYZER
 # =============================================================================
 
 class EnhancedAnalyzer:
-    """Enhanced rule-based analyzer with detailed issue detection."""
-    
-    def __init__(self):
-        self._compile_patterns()
-    
-    def _compile_patterns(self):
-        """Compile all regex patterns."""
-        self.issue_patterns = {}
-        for issue, data in ISSUE_TYPES.items():
-            self.issue_patterns[issue] = {
-                'keywords': [k.lower() for k in data['keywords']],
-                'patterns': [re.compile(p, re.IGNORECASE) for p in data['patterns']]
-            }
-        
-        self.component_patterns = {}
-        for comp, data in COMPONENTS.items():
-            self.component_patterns[comp] = {
-                'keywords': [k.lower() for k in data['keywords']],
-                'patterns': [re.compile(p, re.IGNORECASE) for p in data['patterns']]
-            }
-        
-        self.cause_patterns = {}
-        for cause, data in ROOT_CAUSES.items():
-            self.cause_patterns[cause] = {
-                'keywords': [k.lower() for k in data['keywords']],
-                'patterns': [re.compile(p, re.IGNORECASE) for p in data['patterns']]
-            }
-        
-        self.severity_patterns = {}
-        for sev, data in SEVERITY_INDICATORS.items():
-            self.severity_patterns[sev] = {
-                'keywords': [k.lower() for k in data['keywords']],
-                'patterns': [re.compile(p, re.IGNORECASE) for p in data['patterns']]
-            }
-    
-    def _score_match(self, text: str, keywords: list, patterns: list) -> tuple:
-        """Score text and collect evidence."""
-        text_lower = text.lower()
-        score = 0.0
-        evidence = []
-        
-        for kw in keywords:
-            if kw in text_lower:
-                score += 1.0
-                evidence.append(f"keyword: {kw}")
-        
-        for pattern in patterns:
-            match = pattern.search(text)
-            if match:
-                score += 2.0
-                evidence.append(f"pattern: {match.group()}")
-        
-        return score, evidence
-    
-    def _detect_all_matches(self, text: str, pattern_dict: dict) -> List[tuple]:
-        """Detect all matching items with scores."""
-        matches = []
-        for name, data in pattern_dict.items():
-            score, evidence = self._score_match(text, data['keywords'], data['patterns'])
-            if score > 0:
-                matches.append((name, score, evidence))
-        return sorted(matches, key=lambda x: -x[1])
-    
+    """Rule-based analyzer for one product profile."""
+
+    def __init__(self, profile: Profile | None = None):
+        self.profile = profile or load_profile(DEFAULT_PROFILE)
+        self.issue_rules = {k: compile_rule(r) for k, r in self.profile.issues.items()}
+        self.component_rules = {k: compile_rule(r, inflect=False) for k, r in self.profile.parts.items()}
+        self.cause_rules = {k: compile_rule(r) for k, r in ROOT_CAUSE_RULES.items()}
+        self.severity_rules = {k: compile_rule(r) for k, r in SEVERITY_RULES.items()}
+        self.damage_rule = compile_rule(PROPERTY_DAMAGE_RULES, inflect=False)
+        self.positive = [word_regex(w) for w in POSITIVE_WORDS]
+        self.negative = [word_regex(w) for w in NEGATIVE_WORDS]
+
+    @staticmethod
+    def _rank(text: str, rules: dict) -> list[tuple[str, float, list[str]]]:
+        scored = [(name, *score_rule(text, compiled)) for name, compiled in rules.items()]
+        return sorted((s for s in scored if s[1] > 0), key=lambda s: -s[1])
+
     def detect_issues(self, text: str) -> List[DetailedIssue]:
-        """Detect all issues mentioned in the review."""
-        issues = []
-        
-        # Detect issue types
-        issue_matches = self._detect_all_matches(text, self.issue_patterns)
-        component_matches = self._detect_all_matches(text, self.component_patterns)
-        cause_matches = self._detect_all_matches(text, self.cause_patterns)
-        severity_matches = self._detect_all_matches(text, self.severity_patterns)
-        
-        # Get primary detections
-        main_issue = issue_matches[0] if issue_matches else ("No Issue", 0, [])
-        main_component = component_matches[0] if component_matches else ("System/Unit", 0, [])
-        main_cause = cause_matches[0] if cause_matches else ("Unknown", 0, [])
-        main_severity = severity_matches[0] if severity_matches else ("Minor", 0, [])
-        
-        # Create primary issue
-        if main_issue[0] != "No Issue":
-            total_score = main_issue[1] + main_component[1] + main_cause[1]
-            confidence = min(total_score / 10.0, 1.0)
-            
-            evidence = main_issue[2] + main_component[2] + main_cause[2]
-            
-            issues.append(DetailedIssue(
-                issue_type=main_issue[0],
-                component=main_component[0],
-                root_cause=main_cause[0],
-                severity=main_severity[0],
-                confidence=round(confidence, 2),
-                evidence=evidence[:5]  # Limit evidence
-            ))
-        
-        # Check for secondary issues (different issue types)
-        for issue_name, score, evidence in issue_matches[1:3]:  # Top 3 issues
-            if score >= 2 and issue_name != main_issue[0]:
-                # Find best component for this issue
-                comp = main_component[0]
-                cause = main_cause[0]
-                
-                issues.append(DetailedIssue(
-                    issue_type=issue_name,
-                    component=comp,
-                    root_cause=cause,
-                    severity=main_severity[0],
-                    confidence=round(min(score / 8.0, 0.9), 2),
-                    evidence=evidence[:3]
-                ))
-        
+        """Return the main issue, then up to two strongly supported others."""
+        text = straighten(text)
+        matches = self._rank(text, self.issue_rules)
+        if not matches:
+            return []
+        component = (self._rank(text, self.component_rules) or [(WHOLE_UNIT, 0, [])])[0]
+        cause = (self._rank(text, self.cause_rules) or [("Unknown", 0, [])])[0]
+        severity = (self._rank(text, self.severity_rules) or [("Minor", 0, [])])[0][0]
+
+        main = matches[0]
+        issues = [DetailedIssue(
+            main[0], component[0], cause[0], severity,
+            round(min((main[1] + component[1] + cause[1]) / 10, 1.0), 2),
+            (main[2] + component[2] + cause[2])[:5],
+        )]
+        issues += [DetailedIssue(name, component[0], cause[0], severity, round(min(score / 8, 0.9), 2), evidence[:3])
+                   for name, score, evidence in matches[1:3] if score >= 2]
         return issues
-    
-    def detect_sentiment(self, text: str, rating: float = None) -> tuple:
-        """Enhanced sentiment detection."""
-        positive_words = [
-            "love", "great", "excellent", "perfect", "amazing", "best", "recommend",
-            "happy", "satisfied", "fantastic", "wonderful", "easy", "works well"
-        ]
-        negative_words = [
-            "terrible", "horrible", "awful", "worst", "hate", "disappointed",
-            "frustrating", "avoid", "waste", "regret", "disaster", "nightmare",
-            "leaked", "flooded", "broke", "failed", "useless", "defective"
-        ]
-        
-        text_lower = text.lower()
-        pos_score = sum(1 for w in positive_words if w in text_lower)
-        neg_score = sum(1 for w in negative_words if w in text_lower)
-        
-        # Weight by rating
-        if rating is not None:
-            if rating >= 4:
-                pos_score += 3
-            elif rating <= 2:
-                neg_score += 3
-            elif rating == 3:
-                pass  # Neutral weight
-        
-        total = pos_score + neg_score
-        if total > 0:
-            sentiment_score = (pos_score - neg_score) / total
-        else:
-            sentiment_score = 0.0
-        
-        if sentiment_score > 0.2:
-            sentiment = "Positive"
-        elif sentiment_score < -0.2:
-            sentiment = "Negative"
-        else:
-            sentiment = "Neutral"
-        
-        return sentiment, round(sentiment_score, 3)
-    
+
+    def detect_sentiment(self, text: str, rating: float | None = None) -> tuple[str, float]:
+        text = straighten(text)
+
+        def count(words):
+            return sum(any(not is_negated(text, *m.span()) for m in w.finditer(text)) for w in words)
+
+        pos, neg = count(self.positive), count(self.negative)
+        if rating is not None and rating >= 4:
+            pos += 3
+        elif rating is not None and rating <= 2:
+            neg += 3
+        score = (pos - neg) / (pos + neg) if pos + neg else 0.0
+        sentiment = "Positive" if score > 0.2 else "Negative" if score < -0.2 else "Neutral"
+        return sentiment, round(score, 3)
+
     def detect_primary_category(self, issues: List[DetailedIssue], sentiment: str) -> str:
-        """Determine primary category based on issues."""
-        if not issues or all(i.issue_type == "No Issue" for i in issues):
+        if not issues:
             return "Positive Experience" if sentiment == "Positive" else "Value Assessment"
-        
-        main_issue = issues[0]
-        
-        # Map issue types to categories
-        category_map = {
-            "Leak": "Product Defect",
-            "Crack/Break": "Product Defect",
-            "Clog/Blockage": "Performance Issue",
-            "Pressure Issue": "Performance Issue",
-            "Fit/Compatibility": "Design Flaw",
-            "Wear/Degradation": "Product Defect",
-            "Assembly Difficulty": "Installation Problem",
-            "Missing/Wrong Part": "Installation Problem",
-            "Quality Concern": "Product Defect",
-            "No Issue": "Positive Experience"
-        }
-        
-        return category_map.get(main_issue.issue_type, "Product Defect")
-    
-    def detect_additional_signals(self, text: str) -> dict:
-        """Detect additional review signals."""
-        text_lower = text.lower()
-        
-        return {
-            'has_property_damage': any(w in text_lower for w in 
-                ["flood", "damage", "ruined", "destroyed", "insurance", "repair"]),
-            'mentions_warranty': any(w in text_lower for w in 
-                ["warranty", "guarantee", "return", "refund", "replacement"]),
-            'would_recommend': (
-                True if any(w in text_lower for w in ["recommend", "would buy again", "love it"]) 
-                else False if any(w in text_lower for w in ["don't buy", "avoid", "don't recommend", "stay away"])
-                else None
-            )
-        }
-    
-    def extract_key_phrases(self, text: str) -> List[str]:
-        """Extract key phrases from text."""
-        phrases = []
-        
-        # Issue-related phrases
-        issue_patterns = [
-            r"(leaked?|flood(ed)?|crack(ed)?|broke|burst).{0,30}",
-            r"(after|within) \d+ (year|month|week|day)s?",
-            r"(easy|hard|difficult|impossible) to (install|replace|use)",
-            r"(great|poor|excellent|terrible) (product|quality|value)",
-            r"(would|wouldn't|don't|do) recommend"
+        return self.profile.issues[issues[0].issue_type]["category"]
+
+    def has_property_damage(self, text: str) -> bool:
+        return score_rule(straighten(text), self.damage_rule)[0] > 0
+
+    @staticmethod
+    def would_recommend(text: str) -> Optional[bool]:
+        text = straighten(text)
+        if re.search(r"(can't|cannot|can not) recommend( \w+){0,3} (enough|highly)", text, re.IGNORECASE):
+            return True
+        mentions = list(re.finditer(r"\brecommend(ed)?\b", text, re.IGNORECASE))
+        if (re.search(r"\b(don't buy|do not buy|avoid|stay away)\b", text, re.IGNORECASE)
+                or any(is_negated(text, *m.span()) for m in mentions)):
+            return False
+        if mentions or re.search(r"\b(would buy again|love it)\b", text, re.IGNORECASE):
+            return True
+        return None
+
+    @staticmethod
+    def extract_key_phrases(text: str) -> List[str]:
+        patterns = [
+            r"\b(leak(ed|s|ing)?|flood(ed)?|crack(ed)?|broke|burst|melted)\b.{0,30}",
+            r"\b(after|within) \d+ (year|month|week|day)s?",
+            r"\b(easy|hard|difficult|impossible) to (install|replace|use|clean)",
+            r"\b(great|poor|excellent|terrible) (product|quality|value)",
+            r"\b(would|wouldn't|don't|do) recommend",
         ]
-        
-        for pattern in issue_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            if matches:
-                if isinstance(matches[0], tuple):
-                    phrases.extend([' '.join(m).strip() for m in matches[:2]])
-                else:
-                    phrases.extend(matches[:2])
-        
-        return list(set(phrases))[:5]
-    
+        found = [m.group().strip() for p in patterns for m in list(re.finditer(p, straighten(text), re.IGNORECASE))[:2]]
+        return list(dict.fromkeys(found))[:5]
+
     def analyze(self, review: dict) -> EnhancedAnalysisResult:
-        """Perform enhanced analysis on a review."""
-        review_id = review.get('reviewId', review.get('id', 'unknown'))
-        title = review.get('title', '')
-        text = review.get('text', '')
-        rating = parse_rating(review.get('rating'))
-        date = parse_date(review.get('date', ''))
-        
-        combined_text = f"{title} {text}"
-        
-        # Core analysis
-        issues = self.detect_issues(combined_text)
-        sentiment, sentiment_score = self.detect_sentiment(combined_text, rating)
-        primary_category = self.detect_primary_category(issues, sentiment)
-        
-        # Additional signals
-        signals = self.detect_additional_signals(combined_text)
-        key_phrases = self.extract_key_phrases(text)
-        
-        # Determine main values
-        main_issue = issues[0] if issues else None
-        
+        """Analyze one review in the shape returned by reviews.load_reviews."""
+        text = f"{review['title']}. {review['text']}"
+        issues = self.detect_issues(text)
+        sentiment, score = self.detect_sentiment(text, review["rating"])
+        main = issues[0] if issues else DetailedIssue(NO_ISSUE, WHOLE_UNIT, "Unknown", "None", 0.0)
         return EnhancedAnalysisResult(
-            review_id=review_id,
-            title=title,
-            text=text,
-            rating=rating,
-            date=date,
-            primary_category=primary_category,
-            sentiment=sentiment,
-            sentiment_score=sentiment_score,
-            issues=issues,
-            main_issue_type=main_issue.issue_type if main_issue else "No Issue",
-            main_component=main_issue.component if main_issue else "System/Unit",
-            main_root_cause=main_issue.root_cause if main_issue else "Unknown",
-            severity=main_issue.severity if main_issue else "None",
-            aspects=["Product"],  # Simplified for now
-            key_phrases=key_phrases,
-            word_count=len(text.split()),
-            has_property_damage=signals['has_property_damage'],
-            mentions_warranty=signals['mentions_warranty'],
-            would_recommend=signals['would_recommend']
+            review_id=review["id"], title=review["title"], text=review["text"],
+            rating=review["rating"], date=review["date"],
+            primary_category=self.detect_primary_category(issues, sentiment),
+            sentiment=sentiment, sentiment_score=score, issues=issues,
+            main_issue_type=main.issue_type, main_component=main.component,
+            main_root_cause=main.root_cause, severity=main.severity,
+            key_phrases=self.extract_key_phrases(text), word_count=len(review["text"].split()),
+            has_property_damage=self.has_property_damage(text),
+            mentions_warranty=bool(re.search(r"\b(warranty|guarantee|refund|return(ed|ing)?)\b", text, re.IGNORECASE)),
+            would_recommend=self.would_recommend(text),
         )
-    
+
     def analyze_batch(self, reviews: list) -> List[EnhancedAnalysisResult]:
-        """Analyze multiple reviews."""
         return [self.analyze(r) for r in reviews]
 
 
@@ -518,10 +296,10 @@ class EnhancedAnalyzer:
 # ENHANCED REPORTING
 # =============================================================================
 
-def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path: str = None):
+def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path: str = None, profile: str = None):
     """Generate comprehensive analysis report."""
     print("\n" + "=" * 80)
-    print("ENHANCED AMAZON REVIEW ANALYSIS REPORT")
+    print("RULE-BASED REVIEW ANALYSIS REPORT")
     print("=" * 80)
     
     n = len(results)
@@ -565,9 +343,9 @@ def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path:
     print(f"\n{'─' * 40}")
     print("🔩 AFFECTED COMPONENTS")
     print(f"{'─' * 40}")
-    component_counts = Counter(r.main_component for r in results if r.main_issue_type != "No Issue")
+    component_counts = Counter(r.main_component for r in results if r.main_issue_type != NO_ISSUE)
     for comp, count in component_counts.most_common(10):
-        pct = 100 * count / len([r for r in results if r.main_issue_type != "No Issue"]) if component_counts else 0
+        pct = 100 * count / len([r for r in results if r.main_issue_type != NO_ISSUE]) if component_counts else 0
         bar = "█" * int(pct / 2)
         print(f"   {comp:20s} {count:4d} ({pct:5.1f}%) {bar}")
     
@@ -598,7 +376,7 @@ def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path:
     
     issue_combos = Counter(
         f"{r.main_component} → {r.main_issue_type}"
-        for r in results if r.main_issue_type != "No Issue"
+        for r in results if r.main_issue_type != NO_ISSUE
     )
     for combo, count in issue_combos.most_common(10):
         pct = 100 * count / n
@@ -608,7 +386,7 @@ def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path:
     critical = [r for r in results if r.has_property_damage]
     if critical:
         print(f"\n{'─' * 40}")
-        print(f"🚨 CRITICAL ISSUES WITH PROPERTY DAMAGE ({len(critical)} reviews)")
+        print(f"🚨 REVIEWS MENTIONING PROPERTY DAMAGE ({len(critical)} reviews)")
         print(f"{'─' * 40}")
         
         critical_components = Counter(r.main_component for r in critical)
@@ -623,8 +401,7 @@ def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path:
     # Show interesting examples
     examples = {
         "Critical Issue": next((r for r in results if r.severity == "Critical"), None),
-        "Major Leak": next((r for r in results if r.main_issue_type == "Leak" and r.severity in ["Critical", "Major"]), None),
-        "Component Failure": next((r for r in results if r.main_component in ["O-Ring/Seal", "Housing/Canister"]), None),
+        "Component Issue": next((r for r in results if r.main_component != WHOLE_UNIT), None),
         "Positive Review": next((r for r in results if r.sentiment == "Positive"), None)
     }
     
@@ -661,70 +438,45 @@ def generate_detailed_report(results: List[EnhancedAnalysisResult], output_path:
             "metadata": {
                 "generated_at": datetime.now().isoformat(),
                 "total_reviews": n,
-                "analysis_type": "enhanced_rule_based"
+                "analysis_type": "enhanced_rule_based",
+                "profile": profile
             },
             "statistics": stats,
             "results": [r.to_dict() for r in results]
         }
         
-        with open(output_path, 'w') as f:
-            json.dump(output, f, indent=2, default=str)
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(output, f, indent=2, ensure_ascii=False, allow_nan=False)
         
         print(f"\n✓ Detailed results saved to {output_path}")
 
 
-def load_data(input_path: str) -> pd.DataFrame:
-    """Load reviews from CSV or JSON."""
-    path = Path(input_path)
-    
-    if path.suffix.lower() == '.csv':
-        df = pd.read_csv(path)
-    elif path.suffix.lower() == '.json':
-        with open(path, 'r') as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                df = pd.DataFrame(data)
-            else:
-                df = pd.DataFrame(data.get('reviews', data.get('results', [data])))
-    else:
-        raise ValueError(f"Unsupported format: {path.suffix}")
-    
-    print(f"✓ Loaded {len(df)} reviews from {path.name}")
-    return df
-
-
 def main():
-    parser = argparse.ArgumentParser(
-        description="Enhanced Amazon review analyzer with detailed issue detection"
-    )
-    
-    parser.add_argument('-i', '--input', required=True,
-                        help='Input file (CSV or JSON)')
-    parser.add_argument('-o', '--output', default=None,
-                        help='Output JSON file for detailed results')
-    parser.add_argument('--limit', type=int, default=None,
-                        help='Limit number of reviews')
-    
+    use_utf8_output()
+    parser = argparse.ArgumentParser(description="Rule-based review analyzer (no model needed)")
+    parser.add_argument('-i', '--input', required=True, help='Input file (CSV or JSON)')
+    parser.add_argument('-o', '--output', default=None, help='Output JSON file for detailed results')
+    parser.add_argument('--profile', default=DEFAULT_PROFILE,
+                        help=f"Product profile: {', '.join(available_profiles())}, or a path to a .toml file")
+    parser.add_argument('--limit', type=int, default=None, help='Limit number of reviews')
     args = parser.parse_args()
-    
-    # Load data
-    df = load_data(args.input)
-    reviews = df.to_dict('records')
-    
-    if args.limit:
+
+    try:
+        profile = load_profile(args.profile)
+        reviews, _ = load_reviews(args.input)
+    except (OSError, ValueError) as e:
+        print(f"❌ {e}")
+        return 1
+    if args.limit is not None:
         reviews = reviews[:args.limit]
-        print(f"ℹ️  Limited to {args.limit} reviews")
-    
-    # Analyze
-    print(f"\n🔄 Analyzing {len(reviews)} reviews with enhanced detection...")
-    analyzer = EnhancedAnalyzer()
-    results = analyzer.analyze_batch(reviews)
-    
-    # Generate report
-    generate_detailed_report(results, args.output)
-    
+        print(f"ℹ️  Limited to {len(reviews)} reviews")
+    if not reviews:
+        print("❌ No reviews to analyze")
+        return 1
+
+    generate_detailed_report(EnhancedAnalyzer(profile).analyze_batch(reviews), args.output, profile.name)
     return 0
 
 
 if __name__ == "__main__":
-    exit(main())
+    raise SystemExit(main())

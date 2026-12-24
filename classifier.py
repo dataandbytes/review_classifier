@@ -1,607 +1,355 @@
 #!/usr/bin/env python3
 """
-Amazon Review Classifier
-Hybrid LLM + Rule-based classification using Ollama/Mistral with Enhanced Taxonomy
+Product review classifier: a local LLM (Ollama) cross-checked by rules.
+
+Every result carries a status:
+  ok        the LLM returned valid output
+  fallback  the LLM failed, so the values come from the rules only
+  failed    no classification; the classification fields are empty
 """
 
-import json
-import time
 import argparse
-import requests
+import json
+from collections import Counter
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from pathlib import Path
-from typing import Optional, List
-from dataclasses import dataclass, asdict, field
-import pandas as pd
+from time import perf_counter
+from typing import Callable, Literal, Optional
+
+import requests
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, create_model
 from tqdm import tqdm
 
+from analyzer_enhanced import EnhancedAnalysisResult, EnhancedAnalyzer
 from config import (
-    PRIMARY_CATEGORIES, ISSUE_TYPES, COMPONENTS, ROOT_CAUSES, SEVERITY_LEVELS,
-    SENTIMENTS, ASPECTS, OLLAMA_MODEL, OLLAMA_URL,
-    REQUEST_TIMEOUT, CLASSIFICATION_PROMPT, SYSTEM_PROMPT,
-    get_category_list, validate_classification,
-    parse_rating, parse_date, RATING_SENTIMENT_MAP
+    CLASSIFICATION_PROMPT, DEFAULT_PROFILE, MAX_OUTPUT_TOKENS, NO_ISSUE, OLLAMA_MODEL, OLLAMA_URL,
+    PRIMARY_CATEGORIES, RATING_SENTIMENT_MAP, REQUEST_TIMEOUT, ROOT_CAUSES, SENTIMENTS,
+    SEVERITY_LEVELS, SYSTEM_PROMPT, WHOLE_UNIT,
 )
+from profiles import Profile, available_profiles, load_profile
+from reviews import load_reviews, use_utf8_output
 
-# Import enhanced analyzer for hybrid approach
-from analyzer_enhanced import EnhancedAnalyzer
+OK, FALLBACK, FAILED = "ok", "fallback", "failed"
+MAX_ATTEMPTS = 2  # one retry when the output breaks the schema
+SEVERITY_RANK = {"None": 1, "Minor": 2, "Major": 3, "Critical": 4}
+
+
+class LLMError(Exception):
+    """The LLM gave no usable answer."""
+
+    def __init__(self, message: str, raw_response: str | None = None):
+        super().__init__(message)
+        self.raw_response = raw_response
+
+
+class InvalidOutput(LLMError):
+    """The LLM answered, but the answer broke the schema."""
+
+
+def build_schema(profile: Profile) -> type[BaseModel]:
+    """Strict output model. Unknown labels, extra fields and wrong types are rejected."""
+    def one_of(values):
+        return (Literal[tuple(values)], ...)
+
+    return create_model(
+        "Classification",
+        __config__=ConfigDict(extra="forbid"),
+        primary_category=one_of(PRIMARY_CATEGORIES),
+        issue_type=one_of(profile.issue_types),
+        component=one_of(profile.components),
+        root_cause=one_of(ROOT_CAUSES),
+        severity=one_of(SEVERITY_LEVELS),
+        sentiment=one_of(SENTIMENTS),
+        has_property_damage=(StrictBool, ...),
+        confidence=(float, Field(ge=0, le=1, strict=True)),
+        reasoning=(str, ...),
+    )
 
 
 @dataclass
 class ClassificationResult:
-    """Structured classification result with enhanced taxonomy."""
     review_id: str
     title: str
     text: str
-    rating: float
+    rating: Optional[float]
     date: str
-    
-    # Enhanced classification fields
-    primary_category: str
-    issue_type: str
-    component: str
-    root_cause: str
-    severity: str
-    sentiment: str
-    confidence: float
-    has_property_damage: bool
-    
-    # Additional metadata
-    reasoning: str
-    processing_time_seconds: float
-    validation_errors: List[str] = None
-    raw_response: str = None
-    
+    status: str
+    error: Optional[str] = None
+
+    primary_category: Optional[str] = None
+    issue_type: Optional[str] = None
+    component: Optional[str] = None
+    root_cause: Optional[str] = None
+    severity: Optional[str] = None
+    sentiment: Optional[str] = None
+    has_property_damage: Optional[bool] = None
+
+    llm_confidence: Optional[float] = None  # the model's own estimate; not calibrated
+    rules_agree: Optional[bool] = None      # rules found the same issue type as the LLM
+    overrides: list[dict] = field(default_factory=list)
+    reasoning: str = ""
+    processing_time_seconds: float = 0.0
+    raw_response: Optional[str] = None
+
     def to_dict(self):
         return asdict(self)
-    
-    @property
-    def issue_summary(self) -> str:
-        """Generate human-readable issue summary."""
-        if self.issue_type == "No Issue":
-            return "No issues reported"
-        comp = self.component if self.component != "System/Unit" else ""
-        cause = f"({self.root_cause.lower()})" if self.root_cause != "Unknown" else ""
-        return f"{comp} {self.issue_type} {cause}".strip().capitalize()
 
 
-class AmazonReviewClassifier:
-    """Hybrid classifier combining LLM intelligence with rule-based heuristics."""
-    
-    def __init__(self, model: str = OLLAMA_MODEL, base_url: str = OLLAMA_URL, 
-                 use_hybrid: bool = True):
+class ReviewClassifier:
+    def __init__(self, model: str = OLLAMA_MODEL, base_url: str = OLLAMA_URL,
+                 use_hybrid: bool = True, profile: Profile | None = None):
         self.model = model
-        self.base_url = base_url.rstrip('/')
-        self.api_url = f"{self.base_url}/api/generate"
+        self.base_url = base_url.rstrip("/")
         self.use_hybrid = use_hybrid
-        
-        # Initialize rule-based analyzer for hybrid approach
-        self.rule_analyzer = EnhancedAnalyzer()
-        
-        self._verify_connection()
-    
-    def _verify_connection(self):
-        """Verify Ollama is running and model is available."""
+        self.profile = profile or load_profile(DEFAULT_PROFILE)
+        self.rules = EnhancedAnalyzer(self.profile)
+        self.schema = build_schema(self.profile)
+
+    def check_ready(self):
+        """Raise LLMError unless Ollama is up and has this exact model."""
         try:
             resp = requests.get(f"{self.base_url}/api/tags", timeout=10)
             resp.raise_for_status()
-            models = [m['name'] for m in resp.json().get('models', [])]
-            
-            # Check if our model is available (handle tag variations)
-            model_base = self.model.split(':')[0]
-            available = any(model_base in m for m in models)
-            
-            if not available:
-                print(f"⚠️  Model '{self.model}' not found. Available: {models}")
-                print(f"   Run: ollama pull {self.model}")
-            else:
-                print(f"✓ Connected to Ollama, model '{self.model}' ready")
-                if self.use_hybrid:
-                    print(f"✓ Hybrid mode enabled (LLM + rule-based heuristics)")
-        except requests.exceptions.ConnectionError:
-            raise ConnectionError(
-                f"Cannot connect to Ollama at {self.base_url}. "
-                "Please run 'ollama serve' first."
-            )
-    
+            names = [m["name"] for m in resp.json().get("models", [])]
+        except (requests.RequestException, ValueError) as e:
+            raise LLMError(f"Cannot reach Ollama at {self.base_url}. Is 'ollama serve' running? ({e})") from e
+        wanted = self.model if ":" in self.model else f"{self.model}:latest"
+        if wanted not in names:
+            raise LLMError(f"Model '{wanted}' is not installed. Run: ollama pull {wanted}\n"
+                           f"   Installed: {', '.join(names) or 'none'}")
+
     def _build_prompt(self, review: dict) -> str:
-        """Build classification prompt for a review."""
+        def bullets(items):
+            return "\n".join(f"   - {name}: {text}" for name, text in items.items())
+
         return CLASSIFICATION_PROMPT.format(
-            title=review.get('title', 'N/A'),
-            text=review.get('text', 'N/A'),
-            rating=review.get('rating', 'N/A'),
-            date=review.get('date', 'N/A')
+            product=self.profile.product,
+            title=review["title"] or "N/A",
+            text=review["text"],
+            rating="N/A" if review["rating"] is None else review["rating"],
+            date=review["date"] or "N/A",
+            categories=bullets(PRIMARY_CATEGORIES),
+            issue_types=", ".join(self.profile.issue_types),
+            components=", ".join(self.profile.components),
+            root_causes=", ".join(ROOT_CAUSES),
+            severities=bullets(SEVERITY_LEVELS),
+            sentiments=", ".join(SENTIMENTS),
         )
-    
+
     def _call_llm(self, prompt: str) -> str:
-        """Call the LLM API."""
         payload = {
             "model": self.model,
-            "prompt": prompt,
             "system": SYSTEM_PROMPT,
+            "prompt": prompt,
             "stream": False,
-            "options": {
-                "temperature": 0.1,
-                "num_predict": 500
-            }
+            "format": self.schema.model_json_schema(),
+            "options": {"temperature": 0.1, "num_predict": MAX_OUTPUT_TOKENS},
         }
-        
         try:
-            resp = requests.post(
-                self.api_url,
-                json=payload,
-                timeout=REQUEST_TIMEOUT
-            )
+            resp = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=REQUEST_TIMEOUT)
             resp.raise_for_status()
-            return resp.json().get('response', '')
-        except requests.exceptions.Timeout:
-            raise TimeoutError(f"LLM request timed out after {REQUEST_TIMEOUT}s")
-        except requests.exceptions.RequestException as e:
-            raise RuntimeError(f"LLM API error: {e}")
-    
-    def _parse_response(self, response: str) -> dict:
-        """Parse JSON from LLM response."""
-        # Try to extract JSON from response
-        response = response.strip()
-        
-        # Find JSON block
-        start_idx = response.find('{')
-        end_idx = response.rfind('}') + 1
-        
-        if start_idx == -1 or end_idx == 0:
-            raise ValueError("No JSON found in response")
-        
-        json_str = response[start_idx:end_idx]
-        
+            return resp.json()["response"]
+        except requests.Timeout as e:
+            raise LLMError(f"LLM request timed out after {REQUEST_TIMEOUT}s") from e
+        except (requests.RequestException, ValueError, KeyError) as e:
+            raise LLMError(f"LLM request failed: {type(e).__name__}: {e}") from e
+
+    def _parse(self, raw: str) -> dict:
+        """Validate the whole response. Nothing is repaired or guessed."""
         try:
-            return json.loads(json_str)
-        except json.JSONDecodeError as e:
-            # Try to fix common issues
-            json_str = json_str.replace("'", '"')
-            json_str = json_str.replace('\n', ' ')
+            return self.schema.model_validate_json(raw).model_dump()
+        except ValidationError as e:
+            problems = "; ".join(f"{'.'.join(map(str, p['loc'])) or 'response'}: {p['msg']}" for p in e.errors())
+            raise InvalidOutput(f"Invalid LLM output: {problems}", raw) from e
+
+    def _ask_llm(self, review: dict) -> tuple[dict, str]:
+        prompt = self._build_prompt(review)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            raw = self._call_llm(prompt)
             try:
-                return json.loads(json_str)
-            except:
-                raise ValueError(f"Failed to parse JSON: {e}")
-    
+                return self._parse(raw), raw
+            except InvalidOutput:
+                if attempt == MAX_ATTEMPTS:
+                    raise
+
     def classify(self, review: dict) -> ClassificationResult:
-        """Classify a single review using hybrid LLM + heuristic approach."""
-        start_time = time.time()
-        
-        # Normalize review data
-        review_id = review.get('reviewId', review.get('id', 'unknown'))
-        title = review.get('title', '')
-        text = review.get('text', '')
-        rating = parse_rating(review.get('rating', 0))
-        date = parse_date(review.get('date', ''))
-        
-        # Step 1: Get rule-based heuristic analysis first
-        heuristic_result = self.rule_analyzer.analyze(review)
-        
-        # Step 2: Call LLM for classification
-        prompt = self._build_prompt({
-            'title': title,
-            'text': text,
-            'rating': rating,
-            'date': date
-        })
-        
+        """Classify one review in the shape returned by reviews.load_reviews."""
+        start = perf_counter()
+        rules = self.rules.analyze(review)
+        base = {
+            "review_id": review["id"], "title": review["title"], "text": review["text"],
+            "rating": review["rating"], "date": review["date"],
+        }
         try:
-            raw_response = self._call_llm(prompt)
-            parsed = self._parse_response(raw_response)
-            llm_success = True
-        except (ValueError, TimeoutError, RuntimeError) as e:
-            # LLM failed, fall back to heuristics
-            parsed = {}
-            raw_response = str(e)
-            llm_success = False
-        
-        # Step 3: Hybrid merge - combine LLM with heuristics
-        if self.use_hybrid:
-            result = self._merge_hybrid_results(
-                llm_result=parsed,
-                heuristic_result=heuristic_result,
-                llm_success=llm_success
-            )
+            llm, raw = self._ask_llm(review)
+        except LLMError as e:
+            values = {}
+            if self.use_hybrid:
+                values = {**self._rule_values(rules), "reasoning": "Rules only: the LLM gave no usable answer"}
+            result = ClassificationResult(**base, status=FALLBACK if self.use_hybrid else FAILED,
+                                          error=str(e), raw_response=e.raw_response, **values)
         else:
-            result = parsed if llm_success else {}
-        
-        # Step 4: Extract final values with validation
-        issue_type = result.get('issue_type', heuristic_result.main_issue_type)
-        if issue_type not in ISSUE_TYPES:
-            issue_type = self._fuzzy_match(issue_type, ISSUE_TYPES) or heuristic_result.main_issue_type
-        
-        component = result.get('component', heuristic_result.main_component)
-        if component not in COMPONENTS:
-            component = self._fuzzy_match(component, COMPONENTS) or heuristic_result.main_component
-        
-        root_cause = result.get('root_cause', heuristic_result.main_root_cause)
-        if root_cause not in ROOT_CAUSES:
-            root_cause = self._fuzzy_match(root_cause, ROOT_CAUSES) or heuristic_result.main_root_cause
-        
-        severity = result.get('severity', heuristic_result.severity)
-        if severity not in SEVERITY_LEVELS:
-            severity = self._fuzzy_match(severity, SEVERITY_LEVELS) or heuristic_result.severity
-        
-        sentiment = result.get('sentiment', heuristic_result.sentiment)
-        if sentiment not in SENTIMENTS:
-            sentiment = self._fuzzy_match(sentiment, SENTIMENTS) or heuristic_result.sentiment
-        
-        primary_category = result.get('primary_category', heuristic_result.primary_category)
-        if primary_category not in PRIMARY_CATEGORIES:
-            primary_category = self._fuzzy_match(primary_category, list(PRIMARY_CATEGORIES.keys())) or heuristic_result.primary_category
-        
-        # Determine confidence based on agreement
-        llm_confidence = float(result.get('confidence', 0.5)) if llm_success else 0.0
-        heuristic_confidence = heuristic_result.issues[0].confidence if heuristic_result.issues else 0.5
-        
-        # Higher confidence if LLM and heuristics agree
-        if llm_success and issue_type == heuristic_result.main_issue_type:
-            final_confidence = min(1.0, (llm_confidence + heuristic_confidence) / 2 + 0.15)
-        else:
-            final_confidence = max(llm_confidence, heuristic_confidence)
-        
-        # Property damage: trust heuristics (keyword-based is reliable for this)
-        has_property_damage = result.get('has_property_damage', False) or heuristic_result.has_property_damage
-        
-        classification = ClassificationResult(
-            review_id=review_id,
-            title=title,
-            text=text,
-            rating=rating,
-            date=date,
-            primary_category=primary_category,
-            issue_type=issue_type,
-            component=component,
-            root_cause=root_cause,
-            severity=severity,
-            sentiment=sentiment,
-            confidence=round(final_confidence, 2),
-            has_property_damage=has_property_damage,
-            reasoning=result.get('reasoning', f"Hybrid: LLM {'+ heuristics' if self.use_hybrid else 'only'}"),
-            processing_time_seconds=time.time() - start_time,
-            raw_response=raw_response if llm_success else None
-        )
-        
-        # Validate
-        classification.validation_errors = validate_classification(result) if llm_success else []
-        
-        return classification
-    
-    def _merge_hybrid_results(self, llm_result: dict, heuristic_result, llm_success: bool) -> dict:
-        """
-        Merge LLM and heuristic results using smart rules.
-        
-        Strategy:
-        - Property damage: Trust heuristics (keyword detection is reliable)
-        - Severity: Use higher severity (be conservative about safety)
-        - Component: Trust heuristics if LLM gives generic "System/Unit"
-        - Issue type: Trust heuristics if LLM is vague or disagrees with keywords
-        - Sentiment: Trust LLM if successful, else heuristics
-        """
-        if not llm_success:
-            # Full fallback to heuristics
-            return {
-                'primary_category': heuristic_result.primary_category,
-                'issue_type': heuristic_result.main_issue_type,
-                'component': heuristic_result.main_component,
-                'root_cause': heuristic_result.main_root_cause,
-                'severity': heuristic_result.severity,
-                'sentiment': heuristic_result.sentiment,
-                'confidence': heuristic_result.issues[0].confidence if heuristic_result.issues else 0.5,
-                'has_property_damage': heuristic_result.has_property_damage,
-                'reasoning': 'Heuristic fallback (LLM failed)'
-            }
-        
-        merged = dict(llm_result)
-        
-        # Property damage: OR logic (if either detects it, flag it)
-        if heuristic_result.has_property_damage:
-            merged['has_property_damage'] = True
-        
-        # Severity: Use more severe assessment (safety first)
-        severity_rank = {'Critical': 4, 'Major': 3, 'Minor': 2, 'None': 1}
-        llm_sev = llm_result.get('severity', 'Minor')
-        heuristic_sev = heuristic_result.severity
-        if severity_rank.get(heuristic_sev, 0) > severity_rank.get(llm_sev, 0):
-            merged['severity'] = heuristic_sev
-        
-        # Component: If LLM says generic "System/Unit" but heuristics found specific
-        if llm_result.get('component') == 'System/Unit' and heuristic_result.main_component != 'System/Unit':
-            merged['component'] = heuristic_result.main_component
-        
-        # Issue type: If LLM says "No Issue" but heuristics detected issues
-        if llm_result.get('issue_type') == 'No Issue' and heuristic_result.main_issue_type != 'No Issue':
-            # Check if heuristic has strong evidence
-            if heuristic_result.issues and heuristic_result.issues[0].confidence > 0.5:
-                merged['issue_type'] = heuristic_result.main_issue_type
-        
-        # Root cause: If LLM says "Unknown" but heuristics found cause
-        if llm_result.get('root_cause') == 'Unknown' and heuristic_result.main_root_cause != 'Unknown':
-            merged['root_cause'] = heuristic_result.main_root_cause
-        
-        # Add evidence from heuristics to reasoning
-        evidence = []
-        if heuristic_result.issues:
-            evidence = heuristic_result.issues[0].evidence[:3]
-        if evidence:
-            merged['reasoning'] = f"{merged.get('reasoning', '')} [Heuristic evidence: {', '.join(evidence)}]"
-        
-        return merged
-    
-    def _fuzzy_match(self, value: str, options: list) -> Optional[str]:
-        """Fuzzy match a value to valid options."""
-        if not value:
-            return None
-        value_lower = value.lower().strip()
-        for option in options:
-            if option.lower() == value_lower:
-                return option
-            if value_lower in option.lower() or option.lower() in value_lower:
-                return option
-        return None
-    
-    def classify_batch(
-        self,
-        reviews: list,
-        progress: bool = True,
-        on_result: callable = None
-    ) -> list:
-        """Classify multiple reviews."""
+            confidence = llm.pop("confidence")
+            rules_agree = llm["issue_type"] == rules.main_issue_type
+            overrides = self._apply_rules(llm, rules) if self.use_hybrid else []
+            result = ClassificationResult(**base, status=OK, llm_confidence=confidence, rules_agree=rules_agree,
+                                          overrides=overrides, raw_response=raw, **llm)
+        result.processing_time_seconds = round(perf_counter() - start, 3)
+        return result
+
+    @staticmethod
+    def _rule_values(rules: EnhancedAnalysisResult) -> dict:
+        return {
+            "primary_category": rules.primary_category,
+            "issue_type": rules.main_issue_type,
+            "component": rules.main_component,
+            "root_cause": rules.main_root_cause,
+            "severity": rules.severity,
+            "sentiment": rules.sentiment,
+            "has_property_damage": rules.has_property_damage,
+        }
+
+    @staticmethod
+    def _apply_rules(values: dict, rules: EnhancedAnalysisResult) -> list[dict]:
+        """Update values in place where the rules win, and record every change."""
+        overrides = []
+
+        def override(name, new, reason):
+            if values[name] != new:
+                overrides.append({"field": name, "llm": values[name], "final": new, "reason": reason})
+                values[name] = new
+
+        if values["issue_type"] == NO_ISSUE and rules.issues and rules.issues[0].confidence > 0.5:
+            override("issue_type", rules.main_issue_type, "strong rule evidence of an issue")
+            if values["primary_category"] == "Positive Experience":
+                override("primary_category", rules.primary_category, "kept consistent with issue_type")
+        if rules.has_property_damage:
+            override("has_property_damage", True, "rules found property damage")
+
+        # Weak rule evidence must not add a cause or severity to a "No Issue" result.
+        has_issue = values["issue_type"] != NO_ISSUE
+        if (has_issue or rules.severity == "Critical") and SEVERITY_RANK[rules.severity] > SEVERITY_RANK[values["severity"]]:
+            override("severity", rules.severity, "more severe assessment wins")
+        if has_issue and values["component"] == WHOLE_UNIT:
+            override("component", rules.main_component, "rules found a specific component")
+        if has_issue and values["root_cause"] == "Unknown":
+            override("root_cause", rules.main_root_cause, "rules found a root cause")
+        return overrides
+
+    def classify_batch(self, reviews: list, progress: bool = True,
+                       on_result: Callable[[ClassificationResult], None] | None = None) -> list[ClassificationResult]:
         results = []
-        iterator = tqdm(reviews, desc="Classifying") if progress else reviews
-        
-        for review in iterator:
+        for review in tqdm(reviews, desc="Classifying", disable=not progress):
             try:
                 result = self.classify(review)
-                results.append(result)
-                
-                if on_result:
-                    on_result(result)
-                    
-            except Exception as e:
-                print(f"\n⚠️  Error classifying {review.get('reviewId', 'unknown')}: {e}")
-                # Add error result
-                results.append(ClassificationResult(
-                    review_id=review.get('reviewId', review.get('id', 'unknown')),
-                    title=review.get('title', ''),
-                    text=review.get('text', ''),
-                    rating=parse_rating(review.get('rating', 0)),
-                    date=parse_date(review.get('date', '')),
-                    primary_category="Error",
-                    issue_type="Unknown",
-                    component="System/Unit",
-                    root_cause="Unknown",
-                    severity="Minor",
-                    sentiment="Neutral",
-                    confidence=0.0,
-                    has_property_damage=False,
-                    reasoning=str(e),
-                    processing_time_seconds=0.0,
-                    validation_errors=[str(e)]
-                ))
-        
+            except Exception as e:  # one bad review must not lose the batch
+                result = ClassificationResult(
+                    review_id=review.get("id", "unknown"), title=review.get("title", ""),
+                    text=review.get("text", ""), rating=review.get("rating"), date=review.get("date", ""),
+                    status=FAILED, error=f"{type(e).__name__}: {e}")
+            results.append(result)
+            if on_result:
+                on_result(result)
         return results
 
 
-def load_reviews(input_path: str) -> list:
-    """Load reviews from CSV or JSON file."""
-    path = Path(input_path)
-    
-    if path.suffix.lower() == '.csv':
-        df = pd.read_csv(path)
-        reviews = df.to_dict('records')
-    elif path.suffix.lower() == '.json':
-        with open(path, 'r') as f:
-            reviews = json.load(f)
-            if isinstance(reviews, dict):
-                reviews = reviews.get('reviews', [reviews])
-    else:
-        raise ValueError(f"Unsupported file format: {path.suffix}")
-    
-    print(f"✓ Loaded {len(reviews)} reviews from {path.name}")
-    return reviews
+def status_counts(results: list[ClassificationResult]) -> dict:
+    counts = Counter(r.status for r in results)
+    return {s: counts[s] for s in (OK, FALLBACK, FAILED)}
 
 
-def save_results(results: list, output_path: str):
-    """Save classification results to JSON."""
+def save_results(results: list[ClassificationResult], output_path: str,
+                 classifier: ReviewClassifier, skipped_rows: int = 0):
     output = {
         "metadata": {
             "generated_at": datetime.now().isoformat(),
+            "model": classifier.model,
+            "profile": classifier.profile.name,
+            "mode": "hybrid" if classifier.use_hybrid else "llm_only",
             "total_reviews": len(results),
-            "model": OLLAMA_MODEL
+            "skipped_rows": skipped_rows,
+            "status_counts": status_counts(results),
         },
-        "results": [r.to_dict() for r in results]
+        "results": [r.to_dict() for r in results],
     }
-    
-    with open(output_path, 'w') as f:
-        json.dump(output, f, indent=2)
-    
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(output, f, indent=2, ensure_ascii=False, allow_nan=False)
     print(f"✓ Saved {len(results)} results to {output_path}")
 
 
-def evaluate_results(results: list):
-    """Print evaluation summary with enhanced taxonomy."""
-    print("\n" + "=" * 70)
-    print("ENHANCED CLASSIFICATION SUMMARY")
-    print("=" * 70)
-    
-    # Basic stats
-    total = len(results)
-    errors = sum(1 for r in results if r.validation_errors)
-    avg_time = sum(r.processing_time_seconds for r in results) / total if total else 0
-    damage_count = sum(1 for r in results if r.has_property_damage)
-    
-    print(f"\n📊 Overview:")
-    print(f"   • Total reviews: {total}")
-    print(f"   • Classification errors: {errors} ({100*errors/total:.1f}%)" if total else "")
-    print(f"   • Property damage mentions: {damage_count} ({100*damage_count/total:.1f}%)" if total else "")
-    print(f"   • Avg processing time: {avg_time:.2f}s per review")
-    
-    # Issue Type distribution
-    issue_types = {}
-    for r in results:
-        it = r.issue_type
-        issue_types[it] = issue_types.get(it, 0) + 1
-    
-    print(f"\n🔧 Issue Type Distribution:")
-    for it, count in sorted(issue_types.items(), key=lambda x: -x[1]):
-        pct = 100 * count / total if total else 0
-        bar = "█" * int(pct / 3)
-        print(f"   {it:22s} {count:4d} ({pct:5.1f}%) {bar}")
-    
-    # Component distribution
-    components = {}
-    for r in results:
-        if r.issue_type != "No Issue":
-            comp = r.component
-            components[comp] = components.get(comp, 0) + 1
-    
-    if components:
-        print(f"\n🔩 Affected Components:")
-        for comp, count in sorted(components.items(), key=lambda x: -x[1])[:8]:
-            pct = 100 * count / sum(components.values())
-            bar = "█" * int(pct / 3)
-            print(f"   {comp:22s} {count:4d} ({pct:5.1f}%) {bar}")
-    
-    # Root Cause distribution
-    causes = {}
-    for r in results:
-        if r.root_cause != "Unknown":
-            causes[r.root_cause] = causes.get(r.root_cause, 0) + 1
-    
-    if causes:
-        print(f"\n🎯 Root Causes:")
-        for cause, count in sorted(causes.items(), key=lambda x: -x[1]):
-            pct = 100 * count / total if total else 0
-            print(f"   {cause:25s} {count:4d} ({pct:5.1f}%)")
-    
-    # Severity distribution
-    severities = {}
-    for r in results:
-        sev = r.severity
-        severities[sev] = severities.get(sev, 0) + 1
-    
-    print(f"\n⚠️  Severity Distribution:")
-    severity_colors = {"Critical": "🔴", "Major": "🟠", "Minor": "🟡", "None": "🟢"}
-    for sev in ["Critical", "Major", "Minor", "None"]:
-        count = severities.get(sev, 0)
-        pct = 100 * count / total if total else 0
-        print(f"   {severity_colors.get(sev, '')} {sev:10s} {count:4d} ({pct:5.1f}%)")
-    
-    # Sentiment distribution
-    sentiments = {}
-    for r in results:
-        sent = r.sentiment
-        sentiments[sent] = sentiments.get(sent, 0) + 1
-    
-    print(f"\n💭 Sentiment Distribution:")
-    for sent, count in sorted(sentiments.items(), key=lambda x: -x[1]):
-        pct = 100 * count / total if total else 0
-        emoji = {"Positive": "😊", "Neutral": "😐", "Negative": "😠"}.get(sent, "")
-        print(f"   {emoji} {sent:15s} {count:4d} ({pct:5.1f}%)")
-    
-    # Top specific issues (Component + Issue Type)
-    combos = {}
-    for r in results:
-        if r.issue_type != "No Issue":
-            combo = f"{r.component} → {r.issue_type}"
-            combos[combo] = combos.get(combo, 0) + 1
-    
-    if combos:
-        print(f"\n🏆 Top Specific Issues:")
-        for combo, count in sorted(combos.items(), key=lambda x: -x[1])[:10]:
-            pct = 100 * count / total if total else 0
-            print(f"   {combo:40s} {count:4d} ({pct:5.1f}%)")
-    
-    # Rating vs Sentiment alignment
-    print(f"\n🎯 Rating-Sentiment Alignment:")
-    aligned = 0
-    for r in results:
-        expected = RATING_SENTIMENT_MAP.get(r.rating, "Neutral")
-        if r.sentiment == expected:
-            aligned += 1
-    
-    alignment_pct = 100 * aligned / total if total else 0
-    print(f"   Aligned with star rating: {aligned}/{total} ({alignment_pct:.1f}%)")
-    
-    # Confidence stats
-    confidences = [r.confidence for r in results if r.confidence > 0]
-    
-    if confidences:
-        print(f"\n📈 Confidence Scores:")
-        print(f"   Avg: {sum(confidences)/len(confidences):.2f}, Min: {min(confidences):.2f}, Max: {max(confidences):.2f}")
-    
-    print("\n" + "=" * 70)
+def print_status(results: list[ClassificationResult]):
+    counts = status_counts(results)
+    print(f"\nStatus: {counts[OK]} ok, {counts[FALLBACK]} fallback (rules only), {counts[FAILED]} failed")
+    errors = Counter(r.error for r in results if r.error)
+    for error, count in errors.most_common(5):
+        print(f"   ⚠️  {count} × {error[:200]}")
 
 
-def main():
+def print_summary(results: list[ClassificationResult]):
+    """Print distributions for reviews the LLM classified. This does not measure accuracy."""
+    ok = [r for r in results if r.status == OK]
+    print("\n" + "=" * 70 + f"\nSUMMARY OF {len(ok)} LLM-CLASSIFIED REVIEWS (fallback and failed excluded)\n" + "=" * 70)
+    if not ok:
+        print("Nothing to summarize.")
+        return
+
+    def show(title, values, order=None):
+        counts = Counter(values)
+        print(f"\n{title}:")
+        for name in order or [n for n, _ in counts.most_common(10)]:
+            pct = 100 * counts[name] / len(ok)
+            print(f"   {name:34s} {counts[name]:4d} ({pct:5.1f}%) {'█' * int(pct / 3)}")
+
+    show("Issue type", (r.issue_type for r in ok))
+    show("Affected component", (r.component for r in ok if r.issue_type != NO_ISSUE))
+    show("Root cause", (r.root_cause for r in ok if r.root_cause != "Unknown"))
+    show("Severity", (r.severity for r in ok), order=list(reversed(SEVERITY_RANK)))
+    show("Sentiment", (r.sentiment for r in ok), order=SENTIMENTS)
+
+    rated = [r for r in ok if r.rating is not None]
+    aligned = sum(r.sentiment == RATING_SENTIMENT_MAP.get(r.rating) for r in rated)
+    print(f"\nProperty damage flagged:       {sum(r.has_property_damage for r in ok)}")
+    print(f"Changed by rules:              {sum(bool(r.overrides) for r in ok)}")
+    print(f"Rules agree on issue type:     {sum(bool(r.rules_agree) for r in ok)}")
+    print(f"Average time:                  {sum(r.processing_time_seconds for r in ok) / len(ok):.2f}s")
+    print(f"Sentiment matches star rating: {aligned}/{len(rated)}")
+    print("   (not accuracy: the model sees the star rating)")
+
+
+def main() -> int:
+    use_utf8_output()
     parser = argparse.ArgumentParser(
-        description="Classify Amazon reviews using hybrid LLM + heuristics",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Hybrid mode (default) - LLM + rule-based heuristics
-  python classifier.py -i reviews.csv -o results.json
-  
-  # LLM-only mode (disable heuristics)
-  python classifier.py -i reviews.csv -o results.json --no-hybrid
-  
-  # With evaluation summary
-  python classifier.py -i reviews.csv -o results.json --evaluate
-  
-  # Limit to first 10 reviews
-  python classifier.py -i reviews.csv -o results.json --limit 10
-        """
-    )
-    
-    parser.add_argument('-i', '--input', required=True,
-                        help='Input file (CSV or JSON)')
-    parser.add_argument('-o', '--output', required=True,
-                        help='Output JSON file')
-    parser.add_argument('--evaluate', action='store_true',
-                        help='Print evaluation summary')
-    parser.add_argument('--limit', type=int, default=None,
-                        help='Limit number of reviews to process')
-    parser.add_argument('--model', default=OLLAMA_MODEL,
-                        help=f'Ollama model to use (default: {OLLAMA_MODEL})')
-    parser.add_argument('--no-progress', action='store_true',
-                        help='Disable progress bar')
-    parser.add_argument('--no-hybrid', action='store_true',
-                        help='Disable hybrid mode (use LLM only)')
-    
+        description="Classify product reviews with a local LLM cross-checked by rules",
+        epilog="Exit codes: 0 all ok, 1 could not run, 2 finished but some reviews are fallback or failed.")
+    parser.add_argument("-i", "--input", required=True, help="Input file (CSV or JSON)")
+    parser.add_argument("-o", "--output", required=True, help="Output JSON file")
+    parser.add_argument("--profile", default=DEFAULT_PROFILE,
+                        help=f"Product profile: {', '.join(available_profiles())}, or a path to a .toml file")
+    parser.add_argument("--summary", "--evaluate", action="store_true", help="Print result distributions")
+    parser.add_argument("--limit", type=int, help="Limit number of reviews to process")
+    parser.add_argument("--model", default=OLLAMA_MODEL, help=f"Ollama model (default: {OLLAMA_MODEL})")
+    parser.add_argument("--no-progress", action="store_true", help="Disable progress bar")
+    parser.add_argument("--no-hybrid", action="store_true", help="LLM only: no rule overrides and no fallback")
     args = parser.parse_args()
-    
-    # Load reviews
-    reviews = load_reviews(args.input)
-    
-    if args.limit:
-        reviews = reviews[:args.limit]
-        print(f"ℹ️  Limited to {args.limit} reviews")
-    
-    # Initialize classifier
+
     try:
-        classifier = AmazonReviewClassifier(
-            model=args.model,
-            use_hybrid=not args.no_hybrid
-        )
-    except ConnectionError as e:
+        classifier = ReviewClassifier(args.model, use_hybrid=not args.no_hybrid, profile=load_profile(args.profile))
+        reviews, skipped = load_reviews(args.input)
+        classifier.check_ready()
+    except (LLMError, OSError, ValueError) as e:
         print(f"❌ {e}")
         return 1
-    
-    # Classify
-    print(f"\n🔄 Classifying {len(reviews)} reviews...")
+    if args.limit is not None:
+        reviews = reviews[:args.limit]
+
+    print(f"Classifying {len(reviews)} reviews with {classifier.model}, profile {classifier.profile.name}")
     results = classifier.classify_batch(reviews, progress=not args.no_progress)
-    
-    # Save results
-    save_results(results, args.output)
-    
-    # Evaluate
-    if args.evaluate:
-        evaluate_results(results)
-    
-    return 0
+    save_results(results, args.output, classifier, skipped)
+    if args.summary:
+        print_summary(results)
+    print_status(results)
+    return 0 if all(r.status == OK for r in results) else 2
 
 
 if __name__ == "__main__":
-    exit(main())
+    raise SystemExit(main())

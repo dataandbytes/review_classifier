@@ -1,0 +1,76 @@
+# Synthetic company, used for demos and tests.
+# Patterns are case-insensitive regular expressions, anchored at a word start.
+company = "Quillmere Kitchen (synthetic)"
+product = "air fryer"
+
+[issue_types."Overheating/Fire"]
+category = "Product Defect"
+keywords = ["fire", "flame", "spark", "melted", "melting", "scorched", "overheat", "burning"]
+patterns = ['caught fire', 'burn(ed|t|ing)? (a hole|smell|plastic)', '(plug|cord|outlet) (had |has )?melted']
+
+[issue_types."Power Failure"]
+category = "Performance Issue"
+keywords = ["dead", "died", "stopped working"]
+patterns = ["(won't|doesn't|will not|does not) (turn on|start|heat|power)", 'stopped (working|heating|turning)', 'trip(s|ped)? the breaker', 'breaker tripped']
+
+[issue_types."Smoke/Odor"]
+category = "Performance Issue"
+keywords = ["smoke", "smoking", "smell", "stink", "odor", "odour", "fumes"]
+patterns = ['smells? (like|of)', 'tastes? (like|of) (plastic|chemical)']
+
+[issue_types."Coating Peeling"]
+category = "Product Defect"
+keywords = ["peel", "flaking", "flakes", "chipping"]
+patterns = ['(coating|nonstick|non-stick) .{0,30}(peel|flak|chip|com)']
+
+[issue_types."Crack/Break"]
+category = "Product Defect"
+keywords = ["crack", "broke", "broken", "snapped", "shattered"]
+patterns = ['(handle|drawer|door) (came|fell|broke|snapped) (off|apart)', 'fell apart']
+
+[issue_types."Control Malfunction"]
+category = "Performance Issue"
+keywords = ["unresponsive", "glitch"]
+patterns = ['(screen|display|panel) (went |is |goes )?(blank|frozen|dead)', '(buttons?|touchscreen) .{0,20}(stop|not) respond', 'timer is off', 'shuts off']
+
+[issue_types."Uneven Cooking"]
+category = "Performance Issue"
+keywords = ["uneven", "unevenly", "undercooked"]
+patterns = ['(raw|cold|pale) (in|on|under|inside|unless)', 'half .{0,30}(done|cooked)']
+
+[issue_types."Noise/Vibration"]
+category = "Design Flaw"
+keywords = ["loud", "noisy", "rattle", "vibrate", "piercing"]
+patterns = ['sounds like']
+
+[issue_types."Cleaning Difficulty"]
+category = "Maintenance Issue"
+keywords = ["hard to clean"]
+patterns = ['(pain|hard|difficult|impossible) to (clean|wash)', 'not dishwasher safe', 'awful cleaning']
+
+[issue_types."Missing/Wrong Part"]
+category = "Product Defect"
+keywords = ["missing", "not included", "wrong part"]
+patterns = ['(did not|didn.?t) include', 'wrong (part|item|model|colou?r)']
+
+[issue_types."Quality Concern"]
+category = "Product Defect"
+keywords = ["cheap", "flimsy", "poor quality", "wobble"]
+patterns = ['feels? (cheap|flimsy)', '(manual|instructions) (is|are) (useless|unclear|confusing)']
+
+[components."Basket/Tray"]
+keywords = ["basket", "tray", "rack", "mesh"]
+[components."Heating Element"]
+keywords = ["heating element", "element", "coil"]
+[components."Fan/Motor"]
+keywords = ["fan", "motor"]
+[components."Control Panel"]
+keywords = ["touchscreen", "screen", "display", "panel", "button", "dial", "timer", "preset", "beep"]
+[components."Power Cord/Plug"]
+keywords = ["cord", "plug", "cable"]
+[components."Drawer/Handle"]
+keywords = ["drawer", "handle", "door"]
+[components."Housing/Exterior"]
+keywords = ["housing", "body", "underside", "side panel", "exterior"]
+[components."Instructions/Manual"]
+keywords = ["instructions", "manual"]

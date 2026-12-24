@@ -1,485 +1,109 @@
-# Amazon Review Sentiment Classifier
+# Review defect classifier
 
-Complete ML pipeline for classifying Amazon product reviews with category, subcategory, and sentiment analysis.
+Turns product reviews into structured defect signals: what broke, which part, how severe it was, and whether property was damaged. It runs on your own machine with a local LLM through [Ollama](https://ollama.com), cross-checked by keyword rules.
 
-## Features
+**Status: prototype.** It is a set of command-line scripts. Its accuracy has not been measured, so do not use the output for safety decisions without human review.
 
-- **🤖 LLM Classification (Phase 1)**: Zero-shot classification using Mistral 7B via Ollama
-- **🌐 Web Dashboard**: Flask-based UI for upload, classification, and analytics
-- **🗄️ Database Storage**: SQLite/PostgreSQL support for storing results
-- **⚡ Fine-tuning Pipeline (Phase 2)**: Train fast DeBERTa model on your labeled data (10x faster inference)
-- **📊 Analytics**: Category distribution, sentiment trends, confidence metrics
-- **🏷️ Training Data Management**: Verify LLM labels and export for fine-tuning
+## How it works
 
-## Hardware Requirements
+1. `reviews.py` loads a CSV or JSON file into one consistent shape.
+2. The rules in a product profile score the text. Simple negation such as "never leaked" is handled.
+3. The LLM classifies the review. Its output must match a strict JSON schema. Invalid output is retried once, then rejected. It is never repaired or guessed.
+4. In hybrid mode, the rules can override the LLM in a few cases, such as when they find property damage. Every override is recorded with the LLM's original answer.
 
-- **Minimum**: 8GB VRAM, 16GB RAM
-- **Recommended**: 8GB+ VRAM, 32GB RAM, 8+ CPU cores
-- Works great on your setup (24 cores, 8GB VRAM, 32GB RAM)
+## Setup
 
-## Quick Start
-
-### 1. Install Dependencies
+Needs Python 3.11 or later, and Ollama 0.5 or later for schema-constrained output.
 
 ```bash
-# Core + Web UI
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+source .venv/bin/activate       # macOS or Linux
 pip install -r requirements.txt
 
-# Install Ollama
-curl -fsSL https://ollama.ai/install.sh | sh
-ollama pull mistral:7b-instruct
-ollama serve  # Run in separate terminal
+ollama serve                    # in a separate terminal
+ollama pull phi4
 ```
 
-### 2. Prepare Your Data
+## Try it
+
+The repository includes 50 synthetic reviews for **Quillmere Kitchen**, an invented air fryer company. See [samples/README.md](samples/README.md).
 
 ```bash
-# Convert Amazon reviews CSV to JSON format
-python prepare_data.py -i amazon_reviews.csv -o reviews.json
-python analyzer_enhanced.py -i amazon_reviews.csv -o reviews_1.json
+# Rules only, no model needed
+python analyzer_enhanced.py --profile quillmere_air_fryer -i samples/quillmere_air_fryer_reviews.csv
 
+# LLM and rules
+python classifier.py --profile quillmere_air_fryer -i samples/quillmere_air_fryer_reviews.csv -o results.json --summary
+
+# Results as CSV
+python prepare_data.py --to-csv results.json -o results.csv
 ```
-python prepare_data.py --to-csv results.json -o llmoutput.csv
 
-### 3. Run Web UI
+| `classifier.py` option | Effect |
+|---|---|
+| `--profile NAME` | Product profile, or a path to a `.toml` file (default `water_filter`) |
+| `--model NAME` | Any installed Ollama model (default `phi4:latest`) |
+| `--no-hybrid` | LLM only: no overrides and no fallback |
+| `--limit N` | Process the first N reviews |
+| `--summary` | Print result distributions |
+
+The environment variables `OLLAMA_MODEL` and `OLLAMA_URL` change the defaults. Review text is sent to whatever `OLLAMA_URL` points to.
+
+## Input
+
+A CSV or JSON file with a review text column. Title, rating, date and ID are optional, and common column names are recognised. Any other column is ignored and never reaches the model.
+
+## Output
+
+Each result has a `status`. Check it before using the other fields.
+
+| Status | Meaning |
+|---|---|
+| `ok` | The LLM returned valid output |
+| `fallback` | The LLM failed, so the values come from the rules only. `error` says why |
+| `failed` | No classification. The fields are empty and `error` says why |
+
+`classifier.py` exits with 0 if every review is `ok`, 1 if it could not run, and 2 if it finished with any `fallback` or `failed` results.
+
+Other fields worth knowing:
+
+- `overrides`: each value the rules changed, with the LLM's answer and the reason.
+- `rules_agree`: whether the rules found the same issue type as the LLM.
+- `llm_confidence`: the model's own estimate. It is not calibrated, so do not treat it as a probability.
+
+## Add a product
+
+Copy a file in `profiles/` and edit its issue types, components, keywords and patterns. The prompt, the output schema and the rules all follow the profile. No code changes are needed.
+
+## Known limits
+
+- **Accuracy is unknown.** There is no human-labelled test set yet. Agreement with star ratings is not accuracy, because the model sees the rating.
+- **The rules are crude.** They miss sarcasm and unusual wording, and words such as "fit" or "slow" can trigger an issue in a positive review. In hybrid mode, enough keyword hits can override a correct "No Issue" from the LLM: "I expected cheap plastic but it is solid" does. Whether hybrid mode beats the LLM alone has not been tested.
+- **Results can vary between runs.** The same model can label the same review differently.
+- **One main issue per review.** The other faults in a review are not reported by the classifier.
+- **Prompt injection is not fully prevented.** The schema limits what a malicious review can change to valid labels, but it could still pick the wrong ones.
+- **No PII redaction.** Full review text is copied into the output.
+- **CSV output is not hardened against spreadsheet formulas.** Take care opening untrusted reviews in Excel.
+- **Reviews are processed one at a time, and results are saved at the end.** An interrupted run loses its progress.
+- There is no web app, API, database, access control or audit log.
+
+## Tests
 
 ```bash
-python web_app.py --port 5000
-# Open http://localhost:5000
+pip install -r requirements-dev.txt
+python -m pytest
 ```
 
-### 4. Or Use CLI
+The tests replace the LLM with a fake, so they need neither Ollama nor a GPU. They check behaviour, not classification quality.
+
+To change a dependency, edit the `.in` file and regenerate both lock files:
 
 ```bash
-# Batch classify
-python classifier.py -i reviews.json -o results.json --evaluate
-
-# Interactive mode
-python inference.py --interactive
+uv pip compile --universal --python-version 3.11 requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.11 -c requirements.txt requirements-dev.in -o requirements-dev.txt
 ```
 
-## Project Structure
+## Data and licence
 
-```
-amazon_review_classifier/
-├── README.md                    # This file
-├── requirements.txt             # Python dependencies
-├── config.py                    # Taxonomy and settings
-│
-├── # Phase 1: LLM Classification
-├── prepare_data.py              # CSV to JSON converter for Amazon data
-├── classifier.py                # Core LLM classification logic
-├── inference.py                 # Production inference script
-│
-├── # Web UI & Database
-├── web_app.py                   # Flask web application
-├── database.py                  # SQLite/PostgreSQL storage
-├── templates/                   # HTML templates
-│   ├── base.html
-│   ├── index.html               # Dashboard
-│   ├── classify.html            # Single classification
-│   ├── batch.html               # Batch upload
-│   ├── history.html             # Classification history
-│   ├── analytics.html           # Analytics dashboard
-│   └── training.html            # Training data management
-│
-├── # Phase 2: Fine-tuning
-└── finetune.py                  # DeBERTa fine-tuning pipeline
-```
-
-## Taxonomy for Amazon Product Reviews
-
-### Categories & Subcategories
-
-| Category | Subcategories | Description |
-|----------|---------------|-------------|
-| **Product Quality** | Durability, Defective, Materials, Workmanship | Issues with physical product quality |
-| **Performance** | Works Great, Not As Expected, Stopped Working, Intermittent Issues | How well the product functions |
-| **Installation/Setup** | Easy Install, Difficult Install, Missing Parts, Instructions Unclear | Setup experience |
-| **Usability** | Easy to Use, Complicated, Design Flaw, Inconvenient | Day-to-day use experience |
-| **Value** | Great Value, Overpriced, Worth It, Not Worth It | Price-to-value assessment |
-| **Customer Service** | Helpful Support, Poor Support, No Response, Warranty Issues | Post-purchase support experience |
-| **Shipping/Packaging** | Fast Delivery, Delayed, Damaged Package, Wrong Item | Delivery experience |
-| **Compatibility** | Perfect Fit, Doesn't Fit, Wrong Size, Incompatible | Product compatibility issues |
-| **Safety** | Safety Concern, Leak/Flood Risk, Electrical Issue, Injury Risk | Safety-related concerns |
-| **Longevity** | Long Lasting, Short Lifespan, Wear and Tear, Replacement Needed | Product lifespan |
-
-### Sentiment Labels
-
-| Sentiment | Rating Correlation | Indicators |
-|-----------|-------------------|------------|
-| **Positive** | 4-5 stars | Satisfaction, recommendation, praise |
-| **Neutral** | 3 stars | Mixed feelings, balanced pros/cons |
-| **Negative** | 1-2 stars | Complaints, frustration, warnings |
-
-### Review Aspects (Multi-label)
-
-Reviews can mention multiple aspects:
-
-- **Product**: The physical item itself
-- **Seller**: The vendor/retailer
-- **Delivery**: Shipping and fulfillment
-- **Price**: Cost and value
-- **Service**: Customer support
-- **Comparison**: vs. other products/brands
-
-## Configuration
-
-Edit `config.py` to customize the taxonomy:
-
-```python
-# config.py
-TAXONOMY = {
-    "Product Quality": [
-        "Durability",
-        "Defective", 
-        "Materials",
-        "Workmanship"
-    ],
-    "Performance": [
-        "Works Great",
-        "Not As Expected",
-        "Stopped Working",
-        "Intermittent Issues"
-    ],
-    "Installation/Setup": [
-        "Easy Install",
-        "Difficult Install",
-        "Missing Parts",
-        "Instructions Unclear"
-    ],
-    "Usability": [
-        "Easy to Use",
-        "Complicated",
-        "Design Flaw",
-        "Inconvenient"
-    ],
-    "Value": [
-        "Great Value",
-        "Overpriced",
-        "Worth It",
-        "Not Worth It"
-    ],
-    "Customer Service": [
-        "Helpful Support",
-        "Poor Support",
-        "No Response",
-        "Warranty Issues"
-    ],
-    "Shipping/Packaging": [
-        "Fast Delivery",
-        "Delayed",
-        "Damaged Package",
-        "Wrong Item"
-    ],
-    "Compatibility": [
-        "Perfect Fit",
-        "Doesn't Fit",
-        "Wrong Size",
-        "Incompatible"
-    ],
-    "Safety": [
-        "Safety Concern",
-        "Leak/Flood Risk",
-        "Electrical Issue",
-        "Injury Risk"
-    ],
-    "Longevity": [
-        "Long Lasting",
-        "Short Lifespan",
-        "Wear and Tear",
-        "Replacement Needed"
-    ]
-}
-
-SENTIMENTS = ["Positive", "Neutral", "Negative"]
-
-ASPECTS = [
-    "Product",
-    "Seller", 
-    "Delivery",
-    "Price",
-    "Service",
-    "Comparison"
-]
-
-# Model settings
-OLLAMA_MODEL = "mistral:7b-instruct"
-OLLAMA_URL = "http://localhost:11434"
-
-# Classification prompt template
-CLASSIFICATION_PROMPT = """Analyze this Amazon product review and classify it.
-
-Review Title: {title}
-Review Text: {text}
-Star Rating: {rating}
-
-Classify into:
-1. Category: {categories}
-2. Subcategory: Based on category selection
-3. Sentiment: Positive, Neutral, or Negative
-4. Aspects mentioned: {aspects}
-
-Respond in JSON format:
-{{
-    "category": "...",
-    "subcategory": "...",
-    "sentiment": "...",
-    "aspects": ["...", "..."],
-    "reasoning": "Brief explanation"
-}}
-"""
-```
-
-## Data Format
-
-### Input Format (CSV)
-
-```csv
-date,rating,reviewId,text,title
-"Reviewed in the United States on September 10, 2025",5.0 out of 5 stars,R29BS57LLDFJPG,"Great product, easy install!",Easy to install
-```
-
-### Output Format (JSON)
-
-```json
-{
-    "id": "R29BS57LLDFJPG",
-    "title": "Easy to install",
-    "text": "Great product, easy install!",
-    "rating": 5.0,
-    "date": "2025-09-10",
-    "predicted_category": "Installation/Setup",
-    "predicted_category_confidence": 0.92,
-    "predicted_subcategory": "Easy Install",
-    "predicted_subcategory_confidence": 0.88,
-    "predicted_sentiment": "Positive",
-    "predicted_sentiment_confidence": 0.95,
-    "predicted_aspects": ["Product"],
-    "processing_time_seconds": 2.34
-}
-```
-
-## Web UI
-
-Start the web interface:
-
-```bash
-python web_app.py --port 5000 --debug
-```
-
-**Features:**
-- 📝 **Classify**: Paste a review and get instant classification
-- 📁 **Batch Upload**: Upload CSV files for bulk processing
-- 📜 **History**: Browse and filter past classifications
-- 📊 **Analytics**: View category distribution, sentiment trends, rating correlations
-- 🏷️ **Training Data**: Review LLM labels, verify correctness, export for fine-tuning
-
-## API Endpoints
-
-```bash
-# Single classification
-curl -X POST http://localhost:5000/api/classify \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Great product!", "text": "Easy to install and works perfectly.", "rating": 5.0}'
-
-# Batch classification
-curl -X POST http://localhost:5000/api/batch \
-  -H "Content-Type: application/json" \
-  -d '{"reviews": [{"id": "1", "title": "...", "text": "...", "rating": 5.0}]}'
-
-# Get statistics
-curl http://localhost:5000/api/stats
-
-# Export training data
-curl http://localhost:5000/api/export?verified=true > training_data.json
-
-# Get category distribution
-curl http://localhost:5000/api/analytics/categories
-
-# Get sentiment by rating
-curl http://localhost:5000/api/analytics/sentiment-rating
-```
-
-## Database
-
-Classifications are automatically stored in SQLite (default) or PostgreSQL.
-
-```bash
-# Initialize database
-python database.py init
-
-# View statistics
-python database.py stats
-
-# Export training data
-python database.py export --output training_data.json --verified-only
-
-# Export by category
-python database.py export --category "Safety" --output safety_reviews.json
-```
-
-## Phase 2: Fine-tuning
-
-After collecting 500+ labeled samples, train a fast encoder model:
-
-```bash
-# Export training data from database
-python database.py export --output training_data.json
-
-# Train DeBERTa model (multi-task: category + sentiment)
-python finetune.py train \
-  --data training_data.json \
-  --output finetuned_model \
-  --epochs 5 \
-  --batch-size 8
-
-# Test fine-tuned model
-python finetune.py test \
-  --model-dir finetuned_model \
-  --text "This product leaked and flooded my kitchen!"
-
-# Compare speed: LLM vs Fine-tuned
-python finetune.py compare \
-  --model-dir finetuned_model \
-  --data test_reviews.json
-```
-
-**Expected Results:**
-
-| Model | Inference Time | Accuracy |
-|-------|---------------|----------|
-| Mistral 7B (LLM) | ~3-5 seconds | 85-90% |
-| Fine-tuned DeBERTa | ~30-50 ms | 85-95% |
-| **Speedup** | **~100x faster** | Same or better |
-
-## Sample Classifications
-
-Based on actual reviews from your dataset:
-
-### Example 1: Safety Issue (Negative)
-**Review**: "This will ruin your kitchen and life. Do you hate your kitchen? Your floors? If so, you're in luck, because you might just get to ditch all of those when this filter comes loose and floods your kitchen!"
-
-**Classification**:
-```json
-{
-    "category": "Safety",
-    "subcategory": "Leak/Flood Risk",
-    "sentiment": "Negative",
-    "aspects": ["Product"],
-    "reasoning": "Customer experienced flooding due to product failure, expressing strong dissatisfaction and warning others"
-}
-```
-
-### Example 2: Easy Installation (Positive)
-**Review**: "Easy install. Nice product. Nicely designed product."
-
-**Classification**:
-```json
-{
-    "category": "Installation/Setup",
-    "subcategory": "Easy Install",
-    "sentiment": "Positive",
-    "aspects": ["Product"],
-    "reasoning": "Customer praising ease of installation and overall product design"
-}
-```
-
-### Example 3: Mixed Experience (Neutral)
-**Review**: "The water tastes good, but every time I have to replace the filters I have trouble. It's fussy to seat it properly. I'd give it a 5 for water taste and 2 for ease of use."
-
-**Classification**:
-```json
-{
-    "category": "Usability",
-    "subcategory": "Inconvenient",
-    "sentiment": "Neutral",
-    "aspects": ["Product"],
-    "reasoning": "Mixed review highlighting good product performance but poor maintenance experience"
-}
-```
-
-## Analytics Dashboard
-
-The analytics page provides:
-
-1. **Category Distribution**: Pie/bar chart of review categories
-2. **Sentiment Trends**: Over time sentiment analysis
-3. **Rating vs Sentiment**: Correlation between star ratings and predicted sentiment
-4. **Top Issues**: Most common negative subcategories
-5. **Word Clouds**: Key terms by category
-6. **Confidence Metrics**: Model confidence distributions
-
-## Troubleshooting
-
-### "Cannot connect to Ollama"
-```bash
-ollama serve  # Make sure it's running
-ollama list   # Check if model is downloaded
-```
-
-### Web UI won't start
-```bash
-pip install flask werkzeug pandas
-```
-
-### Fine-tuning out of memory
-```bash
-# Reduce batch size
-python finetune.py train --batch-size 4 --max-length 256
-```
-
-### Low accuracy on specific categories
-- Review misclassifications in the web UI
-- Add more training examples for underperforming categories
-- Adjust classification prompt in config.py
-- Consider category merging if overlap is high
-
-### CSV parsing issues
-```bash
-# Check encoding
-file -i your_file.csv
-
-# Convert if needed
-iconv -f ISO-8859-1 -t UTF-8 your_file.csv > converted.csv
-```
-
-## Best Practices
-
-1. **Start with LLM classification** to quickly label your dataset
-2. **Review edge cases** manually in the training data UI
-3. **Look for patterns** in misclassifications
-4. **Balance your training data** across categories before fine-tuning
-5. **Monitor confidence scores** - low confidence often indicates ambiguous reviews
-6. **Consider multi-label** for reviews covering multiple issues
-
-## Extending the Taxonomy
-
-To add product-specific categories:
-
-```python
-# In config.py, add product-specific subcategories
-PRODUCT_SPECIFIC = {
-    "Water Filter": {
-        "Flow Issues": ["Low Pressure", "No Flow", "Intermittent Flow"],
-        "Filter Problems": ["Leak at Filter", "Hard to Replace", "Short Lifespan"],
-        "Water Quality": ["Bad Taste", "Cloudy Water", "Contaminants"]
-    }
-}
-```
-# Convert CSV to JSON
-python prepare_data.py -i amazon_reviews.csv -o reviews.json
-
-# With ground truth labels (based on star rating)
-python prepare_data.py -i reviews.csv -o reviews.json --ground-truth
-
-# Preview file contents
-python prepare_data.py --preview reviews.csv
-
-# Validate JSON format
-python prepare_data.py --validate reviews.json
-
-
-## License
-
-MIT
+Real review files are excluded from Git because their source and usage rights have not been confirmed. No licence file has been added yet.

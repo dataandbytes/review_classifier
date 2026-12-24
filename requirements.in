@@ -1,0 +1,4 @@
+pandas==3.0.3
+pydantic==2.13.5
+requests==2.34.2
+tqdm==4.68.1
