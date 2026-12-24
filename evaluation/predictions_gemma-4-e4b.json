@@ -18,7 +18,7 @@
       "sha256": "a555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2"
     },
     "runtime": "ghcr.io/ggml-org/llama.cpp@sha256:17fc3f82732424c3c12f015838fdfa1ddf3b61340e11c15872a8685364362df8",
-    "settings": "temperature 0.1, seed 1, thinking off, 4 reviews at a time. Prompt and checks from commit 3915601"
+    "settings": "temperature 0.1, seed 1, thinking off, 4 reviews at a time. Prompt and checks from commit c149d79"
   },
   "results": [
     {
