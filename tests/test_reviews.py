@@ -41,8 +41,8 @@ def test_missing_optional_columns(tmp_path):
 
 
 def test_empty_rows_are_counted(tmp_path):
-    reviews, skipped = load_reviews(write(tmp_path, "r.csv", "id,text\n1,Fine\n2,\n"))
-    assert (len(reviews), skipped) == (1, 1)
+    reviews, info = load_reviews(write(tmp_path, "r.csv", "id,text\n1,Fine\n2,\n"))
+    assert (len(reviews), info["skipped_rows"]) == (1, 1)
 
 
 def test_the_word_none_is_not_treated_as_missing(tmp_path):

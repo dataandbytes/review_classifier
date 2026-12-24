@@ -1,13 +1,16 @@
-"""Read review files into one consistent shape."""
+"""Read review files into one consistent shape, with personal data redacted."""
 
 import json
 import math
 import re
 import sys
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
+
+from privacy import redact
 
 # Compared after lower-casing and removing spaces, "_" and "-".
 FIELD_NAMES = {
@@ -72,8 +75,8 @@ def normalize_review(raw: dict, row: int) -> dict:
     }
 
 
-def load_reviews(input_path: str) -> tuple[list[dict], int]:
-    """Return (reviews, number of rows skipped for having no text)."""
+def load_reviews(input_path: str) -> tuple[list[dict], dict]:
+    """Return the reviews and {'skipped_rows': n, 'redactions': {type: n}}."""
     path = Path(input_path)
     suffix = path.suffix.lower()
     if suffix == ".csv":
@@ -95,10 +98,18 @@ def load_reviews(input_path: str) -> tuple[list[dict], int]:
         raise ValueError(f"{path.name}: no reviews with text found (looked for a column named "
                          f"{', '.join(FIELD_NAMES['text'])})")
 
+    redactions = Counter()
+    for r in reviews:
+        for name in ("title", "text"):
+            r[name], found = redact(r[name])
+            redactions += found
+
     print(f"✓ Loaded {len(reviews)} reviews from {path.name}")
+    if redactions:
+        print("  Redacted: " + ", ".join(f"{n} {name}" for name, n in redactions.items()))
     if skipped:
         print(f"⚠️  Skipped {skipped} rows with no review text")
     duplicates = len(reviews) - len({r["id"] for r in reviews})
     if duplicates:
         print(f"⚠️  {duplicates} rows repeat an earlier review ID")
-    return reviews, skipped
+    return reviews, {"skipped_rows": skipped, "redactions": dict(redactions)}

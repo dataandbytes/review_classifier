@@ -133,7 +133,8 @@ def test_one_crash_does_not_lose_the_batch(ollama):
 def run_main(monkeypatch, tmp_path, *extra):
     source, target = tmp_path / "in.json", tmp_path / "out.json"
     source.write_text(json.dumps([REVIEW]), encoding="utf-8")
-    monkeypatch.setattr("sys.argv", ["classifier.py", "-i", str(source), "-o", str(target), "--no-progress", *extra])
+    monkeypatch.setattr("sys.argv", ["classifier.py", "-i", str(source), "-o", str(target), "--no-progress",
+                                     "--db", str(tmp_path / "g.db"), *extra])
     code = c.main()
     return code, json.loads(target.read_text(encoding="utf-8")) if target.exists() else None
 

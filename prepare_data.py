@@ -21,7 +21,7 @@ def convert_csv_to_json(
     include_rating_sentiment: bool = False
 ) -> dict:
     """Convert a review CSV to standardized JSON format."""
-    reviews, skipped = load_reviews(input_path)
+    reviews, info = load_reviews(input_path)
     if limit is not None:
         reviews = reviews[:limit]
         print(f"  Limited to {len(reviews)} reviews")
@@ -37,7 +37,7 @@ def convert_csv_to_json(
             'source_file': Path(input_path).name,
             'generated_at': datetime.now().isoformat(),
             'total_reviews': len(reviews),
-            'skipped_rows': skipped
+            **info
         },
         'reviews': reviews
     }

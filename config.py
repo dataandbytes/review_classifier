@@ -52,6 +52,14 @@ REQUEST_TIMEOUT = 120  # seconds
 MAX_OUTPUT_TOKENS = 800
 DEFAULT_PROFILE = "water_filter"
 
+# Results a person must check. See MODEL_CARD.md for the evidence behind this.
+REVIEW_POLICY = {
+    "severities": ["Critical"],
+    "property_damage": True,
+    "max_rating": 1,
+    "sample_percent": 10,  # random share of everything else
+}
+
 SYSTEM_PROMPT = """You are an expert product review analyst. Your task is to perform detailed issue analysis on customer reviews, identifying specific problems, affected components, and root causes.
 
 Be precise and specific. Choose exactly one value for each field, using only the listed values."""

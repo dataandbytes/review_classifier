@@ -76,6 +76,6 @@ def test_synthetic_labels_are_valid():
     df = pd.read_csv(path, keep_default_na=False)
     assert set(df.expected_issue_type) <= set(profile.issue_types)
     assert set(df.expected_component) <= set(profile.components)
-    reviews, skipped = load_reviews(path)
-    assert (len(reviews), skipped) == (100, 0)
+    reviews, info = load_reviews(path)
+    assert (len(reviews), info) == (100, {"skipped_rows": 0, "redactions": {}})
     assert not any(k.startswith("expected") for r in reviews for k in r)

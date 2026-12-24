@@ -10,9 +10,12 @@ Every result carries a status:
 
 import argparse
 import json
+import sqlite3
+import subprocess
+import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from pathlib import Path
 from time import perf_counter
 from typing import Callable, Literal, Optional
 
@@ -23,9 +26,10 @@ from tqdm import tqdm
 from analyzer_enhanced import EnhancedAnalysisResult, EnhancedAnalyzer
 from config import (
     CLASSIFICATION_PROMPT, DEFAULT_PROFILE, MAX_OUTPUT_TOKENS, NO_ISSUE, OLLAMA_MODEL, OLLAMA_URL,
-    PRIMARY_CATEGORIES, RATING_SENTIMENT_MAP, REQUEST_TIMEOUT, ROOT_CAUSES, SENTIMENTS,
+    PRIMARY_CATEGORIES, RATING_SENTIMENT_MAP, REQUEST_TIMEOUT, REVIEW_POLICY, ROOT_CAUSES, SENTIMENTS,
     SEVERITY_LEVELS, SYSTEM_PROMPT, WHOLE_UNIT,
 )
+from governance import DEFAULT_DB, Store, canonical, now, sha256
 from profiles import Profile, available_profiles, load_profile
 from reviews import load_reviews, use_utf8_output
 
@@ -91,8 +95,40 @@ class ClassificationResult:
     processing_time_seconds: float = 0.0
     raw_response: Optional[str] = None
 
+    review_reasons: list[str] = field(default_factory=list)
+    review_status: str = "not_required"     # or "pending" until a person decides
+
     def to_dict(self):
         return asdict(self)
+
+
+def review_reasons(result: ClassificationResult, run_id: str) -> list[str]:
+    """Why a person must check this result. Empty if nobody has to."""
+    reasons = []
+    if result.status != OK:
+        reasons.append("classification failed")
+    if result.severity in REVIEW_POLICY["severities"]:
+        reasons.append("Critical severity")
+    if REVIEW_POLICY["property_damage"] and result.has_property_damage:
+        reasons.append("property damage")
+    if result.rating is not None and result.rating <= REVIEW_POLICY["max_rating"]:
+        reasons.append("1-star rating")
+    if not reasons and int(sha256(f"{run_id}:{result.review_id}")[:8], 16) % 100 < REVIEW_POLICY["sample_percent"]:
+        reasons.append("random sample")
+    return reasons
+
+
+def code_version() -> dict:
+    """Identify the code by content, and by Git commit when there is one."""
+    root = Path(__file__).parent
+    files = {p.name: sha256(p.read_bytes()) for p in sorted(root.glob("*.py"))}
+    try:
+        def git(*args):
+            return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
+        commit, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain", "--untracked-files=no"))
+    except (OSError, subprocess.CalledProcessError):
+        commit, dirty = None, None
+    return {"code_sha256": sha256(canonical(files)), "git_commit": commit, "uncommitted_changes": dirty}
 
 
 class ReviewClassifier:
@@ -104,19 +140,48 @@ class ReviewClassifier:
         self.profile = profile or load_profile(DEFAULT_PROFILE)
         self.rules = EnhancedAnalyzer(self.profile)
         self.schema = build_schema(self.profile)
+        self.run_id = uuid.uuid4().hex
+        self.model_digest = self.ollama_version = None  # set by check_ready
 
     def check_ready(self):
         """Raise LLMError unless Ollama is up and has this exact model."""
         try:
             resp = requests.get(f"{self.base_url}/api/tags", timeout=10)
             resp.raise_for_status()
-            names = [m["name"] for m in resp.json().get("models", [])]
+            digests = {m["name"]: m.get("digest") for m in resp.json().get("models", [])}
+            resp = requests.get(f"{self.base_url}/api/version", timeout=10)
+            resp.raise_for_status()
+            self.ollama_version = resp.json().get("version")
         except (requests.RequestException, ValueError) as e:
             raise LLMError(f"Cannot reach Ollama at {self.base_url}. Is 'ollama serve' running? ({e})") from e
         wanted = self.model if ":" in self.model else f"{self.model}:latest"
-        if wanted not in names:
+        if wanted not in digests:
             raise LLMError(f"Model '{wanted}' is not installed. Run: ollama pull {wanted}\n"
-                           f"   Installed: {', '.join(names) or 'none'}")
+                           f"   Installed: {', '.join(digests) or 'none'}")
+        self.model_digest = digests[wanted]
+
+    def versions(self) -> dict:
+        """Everything that can change a result, so any result can be traced to its cause."""
+        blank = {"title": "", "text": "", "rating": None, "date": ""}
+        prompt = [SYSTEM_PROMPT, self._build_prompt(blank), self.schema.model_json_schema(), self._options()]
+        return {
+            "model": self.model, "model_digest": self.model_digest, "ollama_version": self.ollama_version,
+            "profile": self.profile.name, "profile_sha256": sha256(canonical(asdict(self.profile))),
+            "prompt_sha256": sha256(canonical(prompt)), "mode": "hybrid" if self.use_hybrid else "llm_only",
+            "review_policy": REVIEW_POLICY, **code_version(),
+        }
+
+    @staticmethod
+    def _options() -> dict:
+        return {"temperature": 0.1, "num_predict": MAX_OUTPUT_TOKENS}
+
+    def labels(self) -> dict[str, list]:
+        """Valid values for each field a reviewer can change."""
+        return {
+            "primary_category": list(PRIMARY_CATEGORIES), "issue_type": self.profile.issue_types,
+            "component": self.profile.components, "root_cause": ROOT_CAUSES, "severity": list(SEVERITY_LEVELS),
+            "sentiment": SENTIMENTS, "has_property_damage": [True, False],
+        }
 
     def _build_prompt(self, review: dict) -> str:
         def bullets(items):
@@ -143,7 +208,7 @@ class ReviewClassifier:
             "prompt": prompt,
             "stream": False,
             "format": self.schema.model_json_schema(),
-            "options": {"temperature": 0.1, "num_predict": MAX_OUTPUT_TOKENS},
+            "options": self._options(),
         }
         try:
             resp = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=REQUEST_TIMEOUT)
@@ -247,6 +312,8 @@ class ReviewClassifier:
                     review_id=review.get("id", "unknown"), title=review.get("title", ""),
                     text=review.get("text", ""), rating=review.get("rating"), date=review.get("date", ""),
                     status=FAILED, error=f"{type(e).__name__}: {e}")
+            result.review_reasons = review_reasons(result, self.run_id)
+            result.review_status = "pending" if result.review_reasons else "not_required"
             results.append(result)
             if on_result:
                 on_result(result)
@@ -258,23 +325,13 @@ def status_counts(results: list[ClassificationResult]) -> dict:
     return {s: counts[s] for s in (OK, FALLBACK, FAILED)}
 
 
-def save_results(results: list[ClassificationResult], output_path: str,
-                 classifier: ReviewClassifier, skipped_rows: int = 0):
-    output = {
-        "metadata": {
-            "generated_at": datetime.now().isoformat(),
-            "model": classifier.model,
-            "profile": classifier.profile.name,
-            "mode": "hybrid" if classifier.use_hybrid else "llm_only",
-            "total_reviews": len(results),
-            "skipped_rows": skipped_rows,
-            "status_counts": status_counts(results),
-        },
-        "results": [r.to_dict() for r in results],
-    }
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(output, f, indent=2, ensure_ascii=False, allow_nan=False)
+def save_results(results: list[ClassificationResult], output_path: str, metadata: dict) -> str:
+    """Write the results file and return its SHA-256."""
+    body = json.dumps({"metadata": metadata, "results": [r.to_dict() for r in results]},
+                      indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    Path(output_path).write_bytes(body)
     print(f"✓ Saved {len(results)} results to {output_path}")
+    return sha256(body)
 
 
 def print_status(results: list[ClassificationResult]):
@@ -330,11 +387,12 @@ def main() -> int:
     parser.add_argument("--model", default=OLLAMA_MODEL, help=f"Ollama model (default: {OLLAMA_MODEL})")
     parser.add_argument("--no-progress", action="store_true", help="Disable progress bar")
     parser.add_argument("--no-hybrid", action="store_true", help="LLM only: no rule overrides and no fallback")
+    parser.add_argument("--db", default=DEFAULT_DB, help=f"Audit log and review queue (default: {DEFAULT_DB})")
     args = parser.parse_args()
 
     try:
         classifier = ReviewClassifier(args.model, use_hybrid=not args.no_hybrid, profile=load_profile(args.profile))
-        reviews, skipped = load_reviews(args.input)
+        reviews, info = load_reviews(args.input)
         classifier.check_ready()
     except (LLMError, OSError, ValueError) as e:
         print(f"❌ {e}")
@@ -342,12 +400,31 @@ def main() -> int:
     if args.limit is not None:
         reviews = reviews[:args.limit]
 
+    metadata = {"run_id": classifier.run_id, "started_at": now(), "input": Path(args.input).name,
+                "input_sha256": sha256(Path(args.input).read_bytes()), **classifier.versions(), **info}
+    try:
+        store = Store(args.db)
+        store.record("run_started", metadata)
+    except sqlite3.Error as e:
+        print(f"❌ Cannot write the audit log {args.db}, so nothing was run: {e}")
+        return 1
+
     print(f"Classifying {len(reviews)} reviews with {classifier.model}, profile {classifier.profile.name}")
     results = classifier.classify_batch(reviews, progress=not args.no_progress)
-    save_results(results, args.output, classifier, skipped)
+    outcome = {"total_reviews": len(results), "status_counts": status_counts(results)}
+    output_hash = save_results(results, args.output, {**metadata, "finished_at": now(), **outcome})
+    try:
+        queued = store.finish_run(classifier.run_id, [r.to_dict() for r in results], classifier.labels(),
+                                  {**outcome, "output": Path(args.output).name, "output_sha256": output_hash})
+    except sqlite3.Error as e:
+        print(f"❌ Results were saved, but the review queue and audit log were not updated: {e}")
+        return 1
+    finally:
+        store.close()
     if args.summary:
         print_summary(results)
     print_status(results)
+    print(f"Human review: {queued} of {len(results)} queued. See: python review_queue.py list")
     return 0 if all(r.status == OK for r in results) else 2
 
 
