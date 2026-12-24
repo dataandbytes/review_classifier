@@ -1,5 +1,7 @@
 # Review defect classifier
 
+[![CI](https://github.com/dataandbytes/review_classifier/actions/workflows/ci.yml/badge.svg)](https://github.com/dataandbytes/review_classifier/actions/workflows/ci.yml)
+
 Finds product defects and safety hazards in customer reviews. An AI model labels each review, keyword rules cross-check it, and a person decides the risky ones, with every decision recorded.
 
 ![The review page. A customer review tries to instruct the AI to ignore its rules. The labels, the reason it was sent to a person and the model's explanation are shown.](docs/review-page.png)
@@ -78,7 +80,7 @@ flowchart LR
 
 - **Evaluate Nova**, first on the synthetic reviews, then on real ones labelled by two people.
 - **Run it on AWS with your sign-in provider.** The [Bedrock policy](infra/bedrock-policy.json) is untested.
-- **Add** backups, high availability, a load test, an image vulnerability scan, rate limits and database migrations.
+- **Add** backups, high availability, a load test, rate limits and database migrations.
 - **Agree** the owners, the approver, the retention period and the alert thresholds.
 
 Known weaknesses:
@@ -112,6 +114,8 @@ python -m pytest
 ```
 
 The tests replace Bedrock with a fake, so they need no AWS account and cost nothing. They check behaviour, not classification quality.
+
+GitHub Actions runs all the tests against PostgreSQL on every push to `main` and every pull request. It also builds the container, runs the demo and scans the image for known vulnerabilities. The scan only reports: it does not fail the build yet.
 
 The service tests are skipped unless `TEST_DATABASE_URL` points to a **throwaway** PostgreSQL. They erase everything in it:
 

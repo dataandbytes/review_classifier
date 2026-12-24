@@ -1,0 +1,89 @@
+# Needs no AWS account and no secrets: Bedrock and the sign-in provider are replaced by stand-ins.
+# Actions are pinned to a commit, because a tag can be moved to different code.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]  # the oldest supported version, and the one in the container
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://postgres:test@127.0.0.1:5432/postgres
+
+  container:
+    name: Container demo and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: deploy/compose.yaml:deploy/compose.demo.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build --build-arg GIT_COMMIT=${{ github.sha }} -t review-defects:local .
+      - name: Start the service
+        run: |
+          python3 deploy/make_env.py
+          docker compose up -d --wait --wait-timeout 120
+      - name: Run the demo
+        run: docker compose exec -T stubs python /dev-tools/demo.py
+      - name: Check the review page
+        run: curl --fail --silent --show-error --output /dev/null http://127.0.0.1:18080/review/
+      - name: Show the logs
+        if: failure()
+        run: docker compose logs --tail 200
+
+      # Report only. To make it block, remove continue-on-error and set fail-build to "true".
+      - name: Scan the image for known vulnerabilities
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        continue-on-error: true
+        with:
+          image: review-defects:local
+          fail-build: "false"
+          output-format: table
+          output-file: vulnerabilities.txt
+      - name: Put the scan in the run summary
+        if: always() && steps.scan.outcome != 'skipped'
+        run: |
+          {
+            echo "## Known vulnerabilities (report only)"
+            echo '```'
+            if [ -s vulnerabilities.txt ]; then head -c 900000 vulnerabilities.txt; else echo "The scan did not produce a report."; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -76,7 +76,7 @@ Submitters only see their own jobs. A person can hold several roles.
 ## Not done yet
 
 - **Never run on AWS, with a real sign-in provider or with Nova.** It has been tested on one machine with stand-ins.
-- No rate limits per user, backups, high availability, load test or image vulnerability scan.
+- No rate limits per user, backups, high availability or load test. The image is scanned for known vulnerabilities, but nobody has worked through the findings.
 - No database migrations. A release that changes tables will need them.
 - Erasure does not reach database backups, or results that someone already downloaded.
 - The review page has no automated browser tests, and has not had an accessibility review.
