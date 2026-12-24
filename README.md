@@ -132,5 +132,3 @@ uv pip compile --universal --python-version 3.11 requirements.in -o requirements
 uv pip compile --universal --python-version 3.11 --generate-hashes -c requirements.txt requirements-service.in -o requirements-service.txt
 uv pip compile --universal --python-version 3.11 -c requirements.txt requirements-dev.in -o requirements-dev.txt
 ```
-
-## Data and licence

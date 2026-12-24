@@ -51,7 +51,7 @@ BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "us.amazon.nova-2-lite-v1:
 REQUEST_TIMEOUT = 60  # seconds
 THROTTLE_ATTEMPTS = 5  # total tries for throttling and network errors, with backoff
 MAX_OUTPUT_TOKENS = 800
-DEFAULT_PROFILE = "water_filter"
+DEFAULT_PROFILE = "quillmere_air_fryer"
 
 # Results a person must check. See MODEL_CARD.md for the evidence behind this.
 REVIEW_POLICY = {

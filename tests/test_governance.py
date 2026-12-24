@@ -145,7 +145,7 @@ def test_versions_are_stamped(flow):
 def test_prompt_and_profile_hashes_change_with_content(monkeypatch, bedrock):  # noqa: F811
     bedrock(VALID)
     before = c.ReviewClassifier().versions()
-    other = c.ReviewClassifier(profile=c.load_profile("quillmere_air_fryer")).versions()
+    other = c.ReviewClassifier(profile=c.load_profile("tests/kettle.toml")).versions()
     monkeypatch.setattr(c, "SYSTEM_PROMPT", "changed")
     after = c.ReviewClassifier().versions()
     assert before["prompt_sha256"] != after["prompt_sha256"] and before["profile_sha256"] == after["profile_sha256"]
@@ -154,7 +154,7 @@ def test_prompt_and_profile_hashes_change_with_content(monkeypatch, bedrock):  #
 
 def test_personal_data_never_reaches_the_model_the_files_or_the_log(flow):
     secret = "jo@example.com"
-    _, fake = flow([{**REVIEW, "title": f"From {secret}", "text": f"It leaked, write to {secret}"}], VALID)
+    _, fake = flow([{**REVIEW, "title": f"From {secret}", "text": f"It sparked, write to {secret}"}], VALID)
     assert flow.queue("decide", 1, "--set", "severity=Major", "--reason", f"asked {secret}") == 0
     assert "[EMAIL]" in fake.requests[0]["messages"][0]["content"][0]["text"] and secret not in json.dumps(fake.requests)
     assert secret not in flow.out.read_text(encoding="utf-8")
@@ -215,7 +215,7 @@ def test_kept_hash_reveals_removed_entries(flow, capsys):
 
 
 def test_purge_removes_text_but_keeps_the_decision(flow):
-    flow([{**REVIEW, "text": "It leaked onto a zebra rug"}], VALID)
+    flow([{**REVIEW, "text": "It burned my zebra rug"}], VALID)
     flow.queue("decide", 1, "--confirm")
     assert b"zebra" in flow.db.read_bytes()
     assert flow.queue("purge", "--review-id", "1") == 0

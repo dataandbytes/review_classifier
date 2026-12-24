@@ -41,7 +41,7 @@ python prepare_data.py --to-csv results.json -o results.csv
 
 | `classifier.py` option | Effect |
 |---|---|
-| `--profile NAME` | Product profile, or a path to a `.toml` file (default `water_filter`) |
+| `--profile NAME` | Product profile, or a path to a `.toml` file (default `quillmere_air_fryer`) |
 | `--model ID` | Bedrock model or inference profile ID (default `us.amazon.nova-2-lite-v1:0`) |
 | `--region NAME` | AWS region (default: from your AWS configuration) |
 | `--db PATH` | Audit log and review queue (default `governance.db`) |

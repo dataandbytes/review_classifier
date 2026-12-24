@@ -137,7 +137,7 @@ def test_llm_failure_counts_against_the_llm_only():
 def test_prediction_files_must_be_consistent(tmp_path):
     a = write_predictions(tmp_path / "a.json", [prediction(REVIEWS[0])])
     other_model = write_predictions(tmp_path / "b.json", [prediction(REVIEWS[1])], model="other")
-    other_profile = write_predictions(tmp_path / "c.json", [], profile="water_filter")
+    other_profile = write_predictions(tmp_path / "c.json", [], profile="kettle")
     for paths, message in [([a, a], "twice"), ([a, other_model], "mix models"), ([other_profile], "used profile")]:
         with pytest.raises(ValueError, match=message):
             e.load_predictions(paths, PROFILE)

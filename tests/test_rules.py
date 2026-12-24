@@ -1,35 +1,36 @@
 import pytest
 
 from analyzer_enhanced import EnhancedAnalyzer
+from config import DEFAULT_PROFILE
 from profiles import available_profiles, load_profile
 from reviews import load_reviews
 
 
-def analyze(text, rating=None, profile="water_filter"):
+def analyze(text, rating=None, profile=DEFAULT_PROFILE):
     review = {"id": "1", "title": "", "text": text, "rating": rating, "date": ""}
     return EnhancedAnalyzer(load_profile(profile)).analyze(review)
 
 
 @pytest.mark.parametrize("text", [
-    "No leaks at all after two weeks", "Not a single drip, never leaked. Perfect.", "It hasn’t leaked",
-    "It didnt leak", "No drips or leaks", "Completely leak-free", "It never once leaked",
+    "No sparks at all after two weeks", "Not a single flame, never sparked. Perfect.", "It hasn’t sparked",
+    "It didnt spark", "No flames or sparks", "Completely spark-free", "It never once sparked",
 ])
-def test_negated_leak_is_not_a_leak(text):
-    assert analyze(text, 5).main_issue_type != "Leak"
+def test_negated_hazard_is_not_a_hazard(text):
+    assert analyze(text, 5).main_issue_type != "Overheating/Fire"
 
 
 @pytest.mark.parametrize("text", [
-    "It leaked", "We couldn't stop the leak", "Not only did it fail, it leaked", "I never expected it to leak",
-    "No leaks for a year. Then it leaked everywhere.", "Nobody could fix the leak",
+    "It sparked", "We couldn't stop the sparks", "Not only did it fail, it sparked", "I never expected it to spark",
+    "No sparks for a year. Then it sparked everywhere.", "Nobody could explain the sparks",
 ])
-def test_real_leak_is_found(text):
-    assert analyze(text, 1).main_issue_type == "Leak"
+def test_real_hazard_is_found(text):
+    assert analyze(text, 1).main_issue_type == "Overheating/Fire"
 
 
 @pytest.mark.parametrize("text, expected", [
     ("I recommend this", True), ("Highly recommended", True), ("I can't recommend it enough", True),
     ("I don't recommend this", False), ("I would not recommend it", False), ("Stay away", False),
-    ("It is a filter", None),
+    ("It is an air fryer", None),
 ])
 def test_would_recommend(text, expected):
     assert analyze(text).would_recommend is expected
@@ -45,12 +46,12 @@ def test_property_damage(text, expected):
 
 
 def test_whole_words_only():
-    assert analyze("Ordered online and it leaked").main_component == "System/Unit"
+    assert analyze("It cracked, and the outdoor cover is fantastic").main_component == "System/Unit"
 
 
 def test_large_cost_counts_only_next_to_damage():
-    assert analyze("It leaked, $6,000 in repairs").severity == "Critical"
-    assert analyze("It leaked, and the kit cost $1,200").severity != "Critical"
+    assert analyze("It sparked, $6,000 in repairs").severity == "Critical"
+    assert analyze("It sparked, and the kit cost $1,200").severity != "Critical"
 
 
 @pytest.mark.parametrize("name", available_profiles())
@@ -59,9 +60,11 @@ def test_profiles_load_and_compile(name):
 
 
 def test_profiles_change_the_labels():
-    text = "Flames came out of the basket"
-    assert analyze(text, 1, "quillmere_air_fryer").main_issue_type == "Overheating/Fire"
-    assert analyze(text, 1, "water_filter").main_issue_type == "No Issue"
+    fire, leak = "Flames came out of the basket", "It leaked from the spout"
+    assert analyze(fire, 1).main_issue_type == "Overheating/Fire"
+    assert analyze(fire, 1, "tests/kettle.toml").main_issue_type == "No Issue"
+    assert analyze(leak, 1).main_issue_type == "No Issue"
+    assert (analyze(leak, 1, "tests/kettle.toml").main_issue_type, analyze(leak, 1, "tests/kettle.toml").main_component) == ("Leak", "Spout")
 
 
 def test_unknown_profile():

@@ -27,7 +27,7 @@ pytestmark = needs_postgres
 
 KEY, OTHER_KEY = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
 ISSUER, AUDIENCE = "https://login.example.com", "review-api"
-REVIEW = {"id": "R1", "title": "Bad", "text": "It leaked and flooded the kitchen", "rating": 1, "date": "2026-01-01"}
+REVIEW = {"id": "R1", "title": "Bad", "text": "It caught fire and left smoke damage in the kitchen", "rating": 1, "date": "2026-01-01"}
 CALM = {**VALID, "primary_category": "Positive Experience", "issue_type": "No Issue", "component": "System/Unit",
         "root_cause": "Unknown", "severity": "None", "sentiment": "Positive", "has_property_damage": False}
 
@@ -55,7 +55,7 @@ def api(pg, monkeypatch):
 
 
 def submit(api, *reviews, **kw):
-    r = api("POST", "/v1/jobs", "submitter", json={"profile": "water_filter", "reviews": list(reviews or [REVIEW])}, **kw)
+    r = api("POST", "/v1/jobs", "submitter", json={"profile": "quillmere_air_fryer", "reviews": list(reviews or [REVIEW])}, **kw)
     assert r.status_code in (200, 202), r.text
     return r.json()["job_id"]
 
@@ -167,7 +167,7 @@ def test_resending_the_same_job_is_safe(api):
     key = {"Idempotency-Key": "k"}
     first = submit(api, headers=key)
     assert submit(api, headers=key) == first
-    changed = api("POST", "/v1/jobs", "submitter", headers=key, json={"profile": "water_filter", "reviews": [{**REVIEW, "text": "x"}]})
+    changed = api("POST", "/v1/jobs", "submitter", headers=key, json={"profile": "quillmere_air_fryer", "reviews": [{**REVIEW, "text": "x"}]})
     assert changed.status_code == 409
     assert submit(api, headers=key, sub="someone-else") != first
     with ThreadPoolExecutor(6) as pool:
@@ -176,7 +176,7 @@ def test_resending_the_same_job_is_safe(api):
 
 def test_personal_data_is_never_stored_or_sent(api):
     w = worker(api.engine)
-    submit(api, {**REVIEW, "title": "From jo@example.com", "text": "It leaked, call 512-555-0143"})
+    submit(api, {**REVIEW, "title": "From jo@example.com", "text": "It sparked, call 512-555-0143"})
     run_all(w)
     stored = "".join(str(sql(api.engine, f"SELECT * FROM {t}")) for t in ("jobs", "tasks", "queue", "audit", "versions"))
     for secret in ("jo@example.com", "555-0143"):
@@ -184,9 +184,9 @@ def test_personal_data_is_never_stored_or_sent(api):
 
 
 @pytest.mark.parametrize("body", [
-    {"profile": "nope", "reviews": [REVIEW]}, {"profile": "water_filter", "reviews": []},
-    {"profile": "water_filter", "reviews": [REVIEW, REVIEW]}, {"profile": "water_filter", "reviews": [{**REVIEW, "rating": 9}]},
-    {"profile": "water_filter", "reviews": [{**REVIEW, "extra": "secret-value"}]},
+    {"profile": "nope", "reviews": [REVIEW]}, {"profile": "quillmere_air_fryer", "reviews": []},
+    {"profile": "quillmere_air_fryer", "reviews": [REVIEW, REVIEW]}, {"profile": "quillmere_air_fryer", "reviews": [{**REVIEW, "rating": 9}]},
+    {"profile": "quillmere_air_fryer", "reviews": [{**REVIEW, "extra": "secret-value"}]},
 ])
 def test_bad_jobs_are_refused_without_repeating_the_input(api, body):
     r = api("POST", "/v1/jobs", "submitter", json=body)
@@ -283,7 +283,7 @@ def test_backoff_grows_and_stops_growing():
 # --- erasing -----------------------------------------------------------------
 
 def test_erasure_reaches_every_copy(api):
-    zebra = {**REVIEW, "text": "It leaked on my zebra rug"}
+    zebra = {**REVIEW, "text": "It burned my zebra rug"}
     done, waiting = submit(api, zebra), None
     run_all(worker(api.engine))
     api("POST", "/v1/queue/1/decision", "reviewer", json={})

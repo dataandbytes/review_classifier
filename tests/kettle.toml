@@ -1,0 +1,10 @@
+# A second, made-up product. It proves that labels and rules follow the profile.
+company = "Test Kettles"
+product = "electric kettle"
+
+[issue_types."Leak"]
+category = "Product Defect"
+keywords = ["leak", "drip"]
+
+[components."Spout"]
+keywords = ["spout"]
