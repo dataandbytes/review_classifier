@@ -27,7 +27,7 @@ docker compose -f deploy/compose.yaml -f deploy/compose.demo.yaml exec stubs pyt
 
 The last command sends 100 synthetic reviews and checks the access rules, retries, erasure and audit log. Then open http://127.0.0.1:18080, choose **raj**, and review the cases yourself.
 
-The demo replays answers recorded from Qwen3 14B, an earlier model, in place of Amazon Bedrock. A stand-in also replaces the company sign-in. To remove the demo and its data, run the same `docker compose` command with `down -v`. If something fails, see [deploy/README.md](deploy/README.md).
+The demo replays answers recorded from Gemma 4 E4B, a small open model, in place of Amazon Bedrock. A stand-in also replaces the company sign-in. To remove the demo and its data, run the same `docker compose` command with `down -v`. If something fails, see [deploy/README.md](deploy/README.md).
 
 ## How it works
 
@@ -62,15 +62,15 @@ flowchart LR
 
 ## Results so far
 
-100 synthetic reviews on **Qwen3 14B, not Nova**, scored against labels intended by their author:
+100 synthetic reviews on **Gemma 4 E4B, not Nova**, scored against labels intended by their author:
 
 | | Rules only | AI only | AI and rules |
 |---|---|---|---|
-| Issue type correct | 56% | 80% | 80% |
-| Severity correct | 36% | 85% | 85% |
-| Critical cases rated Critical | 4 of 16 | 11 of 16 | 11 of 16 |
+| Issue type correct | 56% | 82% | 82% |
+| Severity correct | 36% | 90% | 90% |
+| Critical cases rated Critical | 4 of 16 | 15 of 16 | 15 of 16 |
 
-- **The AI alone missed 5 of 16 Critical cases.** The review policy sent all 16 to a person, along with 14 others. It was chosen using these same reviews, so expect it to do worse on new ones.
+- **People are still needed.** Gemma missed 1 of 16 Critical cases, and an earlier run on Qwen3 14B missed 5. The review policy sent all 16 to a person both times, with about 15 others. It was chosen using these same reviews, so expect it to do worse on new ones.
 - **The rules added almost nothing to the AI's answers.** They remain as a fallback when the AI is unavailable.
 - **This is not evidence of real accuracy.** One AI assistant wrote the reviews, the labels and the rules. Two people still need to label the reviews, and real reviews are needed after that. See [evaluation/README.md](evaluation/README.md).
 

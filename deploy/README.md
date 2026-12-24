@@ -10,7 +10,7 @@ sign-in provider --token--> client --> API --> PostgreSQL <-- workers --> Amazon
 
 ## Try the demo
 
-This needs Docker, and Python for one command. A stand-in replaces Amazon Bedrock and replays answers recorded from Qwen3 14B for the 100 sample reviews. Any other review gets "No Issue". **The demo shows the workflow, not Nova's quality.**
+This needs Docker, and Python for one command. A stand-in replaces Amazon Bedrock and replays answers recorded from Gemma 4 E4B for the 100 sample reviews. Any other review gets "No Issue". **The demo shows the workflow, not Nova's quality.**
 
 ```bash
 docker build -t review-defects:local .

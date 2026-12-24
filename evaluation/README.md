@@ -2,21 +2,37 @@
 
 Compares rules, LLM and hybrid on the same reviews, using one LLM answer per review.
 
-**Amazon Nova: not evaluated yet.** The project now uses Nova 2 Lite. The result below is from an earlier build with Qwen3 14B, and is kept as the baseline to beat.
+**Amazon Nova: not evaluated yet.** The project is built for Nova 2 Lite. The results below are from open models run locally on the same reviews, and are the baseline to beat. The original project used Mistral 7B, which has not been run on these reviews.
 
-**Human labels: not collected yet.** The only result so far, [report_intended_labels.md](report_intended_labels.md), scores the systems against the labels intended by the author of the synthetic reviews. One AI assistant wrote the reviews, their labels and the rules. Do not quote these numbers as real-world accuracy.
+**Human labels: not collected yet.** The results score each system against the labels intended by the author of the synthetic reviews. One AI assistant wrote the reviews, their labels and the rules. Do not quote these numbers as real-world accuracy.
 
-## What the first run suggests
+## Results
 
-Qwen3 14B, 100 synthetic reviews, one run.
+100 synthetic reviews, one run per model, with the same prompt and rules.
 
-- **Hybrid adds almost nothing here.** The rules changed 1 of 100 LLM answers. They found none of the 5 Critical cases the LLM missed.
+| | Rules | Gemma 4 E4B | Qwen3 14B |
+|---|---|---|---|
+| Issue type correct | 56% | 82% | 80% |
+| Component correct | 61% | 75% | 78% |
+| Severity correct | 36% | 90% | 85% |
+| Critical cases rated Critical | 4 of 16 | 15 of 16 | 11 of 16 |
+| False Critical alarms | 0 | 2 | 2 |
+| Property damage caught | 6 of 8 | 8 of 8 | 8 of 8 |
+| False property damage alarms | 0 | 4 | 5 |
+| Reviews sent to a person, before the random sample | – | 31 | 30 |
+| Critical cases sent to a person | – | 16 of 16 | 16 of 16 |
+
+Full reports: [Gemma 4 E4B](report_gemma-4-e4b_intended_labels.md), [Qwen3 14B](report_qwen3-14b_intended_labels.md). Gemma ran as a 4-bit file. The exact file and settings are in the `metadata` of [its predictions](predictions_gemma-4-e4b.json).
+
+## What this suggests
+
+- **Gemma may be the safer of the two, but the test is small.** The accuracy differences are within the margin of error. The gap in Critical cases is 4 reviews.
+- **Hybrid adds almost nothing here.** The rules changed 4 of Gemma's answers and 1 of Qwen3's, and found none of the Critical cases that either model missed.
 - **The rules do not generalise.** They were written after reviews 1–50 and before 51–100. Their issue type accuracy was 86% on the first half and 26% on the second.
-- **The LLM is not safe unsupervised.** It rated 11 of 16 Critical cases as Critical. The misses include exposed wiring and a fryer that turned itself on.
-- **The LLM contradicts itself.** It flagged SYN-067 and SYN-087 as property damage but rated them only Major.
-- **It confuses injury and hazard with property damage.** It caught all 8 real cases, with 5 false alarms.
+- **Neither model is safe unsupervised.** Both rated SYN-064 only Major.
+- **Both raise false property damage alarms.**
 
-The labelling guide counts near misses as Critical. The LLM prompt does not say so, which may explain some of the missed Critical cases. Neither the prompt nor the rules were changed after seeing these results.
+The labelling guide counts near misses as Critical. The LLM prompt does not say so, which may explain some of the missed Critical cases. Neither the prompt nor the rules were changed after seeing the results of either run.
 
 ## Label with two people
 
@@ -32,7 +48,7 @@ python evaluate.py agree --profile quillmere_air_fryer labeling/labels_labeler_1
 
 # 4. Settle the blank cells in labeling/adjudication.xlsx together, then compare.
 #    Leave out --adjudicated if there were no disagreements.
-python evaluate.py compare --profile quillmere_air_fryer --predictions evaluation/predictions_qwen3-14b.json --human labeling/labels_labeler_1.xlsx labeling/labels_labeler_2.xlsx --adjudicated labeling/adjudication.xlsx -o evaluation/report_human_labels.md
+python evaluate.py compare --profile quillmere_air_fryer --predictions evaluation/predictions_gemma-4-e4b.json --human labeling/labels_labeler_1.xlsx labeling/labels_labeler_2.xlsx --adjudicated labeling/adjudication.xlsx -o evaluation/report_human_labels.md
 ```
 
 ## Evaluate Nova

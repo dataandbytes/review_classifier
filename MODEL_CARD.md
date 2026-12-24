@@ -33,13 +33,13 @@ Synthetic replica of a real enterprise project. All companies, reviews and label
 
 **Nova 2 Lite has not been evaluated yet.** Run it and complete this section before anyone relies on it.
 
-An earlier build used a different model, Qwen3 14B. On 100 synthetic reviews, scored against their author's intended labels:
+A different model, Gemma 4 E4B, was run on 100 synthetic reviews and scored against their author's intended labels:
 
 | | Rules | LLM | Hybrid |
 |---|---|---|---|
-| Issue type correct | 56% | 80% | 80% |
-| Severity correct | 36% | 85% | 85% |
-| Critical cases rated Critical | 4 of 16 | 11 of 16 | 11 of 16 |
+| Issue type correct | 56% | 82% | 82% |
+| Severity correct | 36% | 90% | 90% |
+| Critical cases rated Critical | 4 of 16 | 15 of 16 | 15 of 16 |
 
 These figures say nothing about Nova or about real reviews. See [evaluation/README.md](evaluation/README.md).
 
@@ -47,7 +47,7 @@ These figures say nothing about Nova or about real reviews. See [evaluation/READ
 
 A person must check every result that is Critical, flags property damage, has a 1-star rating, or could not be classified by the model. A random 10% of the rest is also checked, to measure what the policy misses.
 
-On the Qwen3 results, the first four conditions sent 30 of 100 reviews to a person and included all 16 Critical cases. Rating a review Critical was not enough alone: that would have missed 5. The policy was chosen using those same 100 reviews, so expect it to do worse on new ones. It would miss a hazard in a 2-star review that the model underrates, except by random sample.
+On the Gemma results, the first four conditions sent 31 of 100 reviews to a person and included all 16 Critical cases. Rating a review Critical was not enough alone: that would have missed 1, and 5 with Qwen3 14B. The policy was chosen using the Qwen3 results on those same 100 reviews, so expect it to do worse on new ones. It would miss a hazard in a 2-star review that the model underrates, except by random sample.
 
 Until a person decides, a result is marked `pending`. Overrides need a reason.
 

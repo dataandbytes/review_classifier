@@ -1,5 +1,5 @@
 # DEMO ONLY. Replaces the sign-in provider and Amazon Bedrock with the stand-ins in dev/stubs.py.
-# The stand-in replays answers recorded from Qwen3 14B for the sample reviews. It is not Nova.
+# The stand-in replays answers recorded from Gemma 4 E4B for the sample reviews. It is not Nova.
 services:
   stubs:
     image: review-defects:local

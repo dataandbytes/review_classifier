@@ -4,7 +4,7 @@ GET  /authorize                              choose who to be, then return to th
 POST /oauth/token                            swap the one-time code for a token (PKCE)
 GET  /token?sub=ann&roles=reviewer,auditor   a signed token, for anyone who asks
 GET  /keys                                   the matching public key
-POST /model/{id}/converse                    replays a recorded answer from Qwen3 14B, or says "No Issue"
+POST /model/{id}/converse                    replays a recorded answer from Gemma 4 E4B, or says "No Issue"
 
 A review containing THROTTLE_ONCE is refused the first time, to show retries.
 """
@@ -30,7 +30,7 @@ KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 KID = uuid.uuid4().hex  # a new key needs a new ID, or the API keeps using the one it cached
 JWK = {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key())), "kid": KID, "use": "sig", "alg": "RS256"}
 RECORDED = {r["text"]: json.loads(r["raw_response"]) for r in json.loads(
-    Path("/evaluation/predictions_qwen3-14b.json").read_text(encoding="utf-8"))["results"]}
+    Path("/evaluation/predictions_gemma-4-e4b.json").read_text(encoding="utf-8"))["results"]}
 NO_ISSUE = {"primary_category": "Positive Experience", "issue_type": "No Issue", "component": "System/Unit",
             "root_cause": "Unknown", "severity": "None", "sentiment": "Neutral", "has_property_damage": False,
             "confidence": 0.0, "reasoning": "[Stand-in] No model read this review."}
@@ -46,7 +46,7 @@ def make_token(sub: str, roles) -> str:
 
 def recorded_answer(prompt: str) -> dict:
     found = next((a for text, a in RECORDED.items() if text in prompt), None)
-    return {**found, "reasoning": f"[Recorded from Qwen3 14B] {found['reasoning']}"} if found else NO_ISSUE
+    return {**found, "reasoning": f"[Recorded from Gemma 4 E4B] {found['reasoning']}"} if found else NO_ISSUE
 
 
 class Handler(BaseHTTPRequestHandler):
