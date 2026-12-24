@@ -27,6 +27,13 @@ pip install -r requirements.txt
 
 Credentials and region come from your normal AWS configuration (`aws configure`, single sign-on or a role). Never put keys in this project. [infra/bedrock-policy.json](infra/bedrock-policy.json) is a starting point for a least-privilege policy: replace `ACCOUNT_ID`, and have it reviewed, because it has not been tested against a live account.
 
+To use a Bedrock API key instead, set it as `AWS_BEARER_TOKEN_BEDROCK` in your shell, with `AWS_REGION`. The scripts do not read `.env` files.
+
+| Error | Meaning |
+|---|---|
+| `Too many tokens per day` | The daily Bedrock token limit for your account and region. It covers all models. Wait, or ask AWS for an increase |
+| `CERTIFICATE_VERIFY_FAILED` | Antivirus or a company proxy is inspecting HTTPS. Set `AWS_CA_BUNDLE` to a file with its root certificate. Do not turn verification off |
+
 Bedrock charges per token. Each run records the tokens it used.
 
 ## Try it
