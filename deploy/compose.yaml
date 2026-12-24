@@ -1,0 +1,73 @@
+# Runs the service on one machine. Build the image first: docker build -t review-defects:local .
+# For the demo without AWS or a sign-in provider, add compose.demo.yaml.
+name: review-defects
+
+x-app: &app
+  image: review-defects:local
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: reviews
+      POSTGRES_USER: review_owner
+      POSTGRES_PASSWORD: ${DB_OWNER_PASSWORD:?run deploy/make_env.py first}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "review_owner", "-d", "reviews"]
+      interval: 3s
+      retries: 20
+    restart: unless-stopped
+
+  setup:
+    <<: *app
+    command: ["python", "-m", "service.setup_db"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql+psycopg://review_owner:${DB_OWNER_PASSWORD}@db/reviews
+      APP_DB_USER: review_app
+      APP_DB_PASSWORD: ${DB_APP_PASSWORD:?run deploy/make_env.py first}
+    depends_on:
+      db: {condition: service_healthy}
+
+  api:
+    <<: *app
+    environment: &api-env
+      DATABASE_URL: postgresql+psycopg://review_app:${DB_APP_PASSWORD}@db/reviews
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OIDC_ROLES_CLAIM: ${OIDC_ROLES_CLAIM:-roles}
+    ports: ["127.0.0.1:18080:8000"]  # put a TLS proxy in front; metrics on 9100 stay private
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
+      interval: 10s
+      start_period: 20s
+    depends_on:
+      setup: {condition: service_completed_successfully}
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "service.worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://review_app:${DB_APP_PASSWORD}@db/reviews
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID:-us.amazon.nova-2-lite-v1:0}
+      RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_BEARER_TOKEN_BEDROCK:  # passed through if set. Leave it unset to use an AWS role; an empty value breaks that
+    stop_grace_period: 2m
+    healthcheck:  # fails if the main loop has not moved for longer than one lease
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(time.time() - os.path.getmtime('/tmp/worker-alive') > 960)"]
+      interval: 30s
+      start_period: 20s
+    deploy: {replicas: 2}
+    depends_on:
+      setup: {condition: service_completed_successfully}
+
+volumes:
+  db:

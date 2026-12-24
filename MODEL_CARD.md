@@ -55,7 +55,7 @@ Until a person decides, a result is marked `pending`. Overrides need a reason.
 
 - Review text is sent to Amazon Bedrock. The US profile processes it in US regions. A `global.` model ID may route it anywhere.
 - Emails, phone numbers, card and US social security numbers, order IDs, street addresses, handles and long numbers are redacted before the model, the output or the queue sees them. **Names and unusual formats are not detected.**
-- The results file and the review queue hold redacted review text. `review_queue.py purge` clears the queue. Results files must be deleted separately. No retention period is set.
+- The results file and the review queue hold redacted review text. `review_queue.py purge` clears the queue. Results files must be deleted separately. The service erases finished jobs after 90 days by default, and one review on request. The right period needs a decision.
 - Review IDs are kept, and may identify a reviewer on the original site.
 - Confirm Bedrock's data terms, and your own invocation logging settings, with your privacy team before using real reviews.
 
@@ -70,9 +70,9 @@ Each run records the model ID, region, prompt, profile, policy and code hashes, 
 | Missed safety case | Review policy, random sample | Depends on people clearing the queue |
 | Prompt injection in a review | Forced schema, 1-star rule, sample | An attacker can still choose valid but wrong labels |
 | Personal data leaving the company | Redaction by pattern | Names, unusual formats |
-| Service outage | `fallback` and `failed` status, all sent to review | No automatic rerun |
-| Altered audit log | Hash chain, `verify --expect` | Someone with file access could rebuild it, unless a hash is kept elsewhere |
-| Reviewer identity | Operating system user name | Not a verified login |
+| Service outage | `fallback` and `failed` status, all sent to review | The command line does not rerun. The service retries for about three hours first |
+| Altered audit log | Hash chain, `verify --expect` | Someone with file or database owner access could rebuild it, unless a hash is kept elsewhere. The service's own account cannot |
+| Reviewer identity | Single sign-on in the service, operating system user name on the command line | The command line login is not verified. Not tested with a real sign-in provider |
 | Model retirement or change | Model ID recorded | AWS states no end of life before 2 December 2026, which has passed. Check the lifecycle page |
 
 ## Changes and monitoring
@@ -88,6 +88,6 @@ Before changing the model, prompt, rules or policy: rerun `evaluate.py compare`,
 | Govern | This card, audit log | Named owners, approval |
 | Map | Intended use, risks | Review with affected teams |
 | Measure | `evaluate.py` | Nova results, human labels, real reviews |
-| Manage | Review queue, override statistics | Alerts, incident process, enforced release gate |
+| Manage | Review queue, override statistics | Connected alerts (rules are in `deploy/alerts.yml`), incident process, enforced release gate |
 
 This is a self-assessment, not a statement of compliance.

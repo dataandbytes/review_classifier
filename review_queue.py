@@ -17,7 +17,9 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from governance import DEFAULT_DB, GovernanceError, Store, now, sha256
+from sqlalchemy.exc import SQLAlchemyError
+
+from governance import DEFAULT_DB, GovernanceError, Store, apply_decision, now, sha256
 from privacy import redact
 from reviews import use_utf8_output
 
@@ -25,7 +27,7 @@ PRIORITY = ["classification failed", "Critical severity", "property damage", "1-
 
 
 def cmd_list(store, args):
-    items = [i for i in store.items() if args.all or not i["decision"]]
+    items = store.items(pending_only=not args.all)
     items.sort(key=lambda i: (min(PRIORITY.index(r) for r in i["reasons"]), i["item_id"]))
     for i in items:
         r, status = i["result"], i["decision"]["decision"] if i["decision"] else "pending"
@@ -73,24 +75,20 @@ def cmd_export(store, args):
     data = json.loads(raw)
     store.verify()
     run_id = data.get("metadata", {}).get("run_id")
-    run = next((e["details"] for e in store.events("run_finished") if e["details"]["run_id"] == run_id), None)
-    if not run:
+    runs = store.events("run_finished", run_id) if run_id else []
+    if not runs:
         raise GovernanceError("This results file has no matching run in the audit log")
-    if run["output_sha256"] != sha256(raw):
+    if runs[0]["details"]["output_sha256"] != sha256(raw):
         raise GovernanceError("This results file was changed after the run finished")
 
-    decisions = store.decisions()
-    for position, r in enumerate(data["results"]):
-        d = decisions.get((run_id, position))
-        if d:
-            r.update({field: change["to"] for field, change in d["changes"].items()})
-            r.update(review_status=d["decision"], reviewer=d["reviewer"], reviewed_at=d["at"], review_reason=d["reason"])
+    decisions = store.decisions(run_id)
+    data["results"] = [apply_decision(r, decisions.get(i)) for i, r in enumerate(data["results"])]
     counts = Counter(r["review_status"] for r in data["results"])
     data["metadata"] |= {"exported_at": now(), "review_status_counts": dict(counts)}
     body = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
     Path(args.output).write_bytes(body)
-    store.record("results_exported", {"run_id": run_id, "output": Path(args.output).name, "output_sha256": sha256(body),
-                                      "review_status_counts": dict(counts)})
+    store.record("results_exported", {"output": Path(args.output).name, "output_sha256": sha256(body),
+                                      "review_status_counts": dict(counts)}, run_id)
     print(f"✓ Saved {args.output}: " + ", ".join(f"{n} {s.replace('_', ' ')}" for s, n in counts.items()))
     if counts["pending"]:
         print(f"⚠️  {counts['pending']} results are still waiting for review")
@@ -123,8 +121,7 @@ def cmd_verify(store, args):
     count, head = store.verify()
     print(f"✓ {count} audit entries, chain intact\nLatest hash: {head}")
     if args.expect:
-        hashes = {r["hash"] for r in store.db.execute("SELECT hash FROM audit")}
-        if args.expect not in hashes:
+        if not store.has_hash(args.expect):
             raise GovernanceError("The hash you kept is not in this log. Entries were removed or rewritten")
         print("✓ The hash you kept is in this log")
 
@@ -172,7 +169,7 @@ def main() -> int:
     store = Store(args.db)
     try:
         return args.func(store, args) or 0
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, SQLAlchemyError) as e:
         print(f"❌ {e}", file=sys.stderr)
         return 1
     finally:

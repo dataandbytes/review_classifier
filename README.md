@@ -4,7 +4,7 @@ Turns product reviews into structured defect signals: what broke, which part, ho
 
 **This is a synthetic replica of a real enterprise project.** The company, reviews and labels in this repository are invented, so the whole workflow can be shown without exposing customer data.
 
-**Status: prototype.** It is a set of command-line scripts. Nova has not been evaluated on this task yet, and accuracy on real reviews has not been measured. See the [model card](MODEL_CARD.md) for intended use, risks and open items.
+**Status: prototype.** It runs as command-line scripts, or as a [service](deploy/README.md) with an API, PostgreSQL, background workers, single sign-on and monitoring. The service has only been tested on one machine, with stand-ins for Bedrock and the sign-in provider. Nova has not been evaluated on this task yet, and accuracy on real reviews has not been measured. See the [model card](MODEL_CARD.md) for intended use, risks and open items.
 
 ## How it works
 
@@ -13,6 +13,10 @@ Turns product reviews into structured defect signals: what broke, which part, ho
 3. Nova classifies the review through a forced tool call, and its answer must match a strict schema. An invalid answer is retried once, then rejected. It is never repaired or guessed.
 4. In hybrid mode, the rules can override Nova in a few cases, such as when they find property damage. Every override is recorded with the original answer.
 5. Risky results go to a human review queue, and the run is written to an audit log.
+
+## Run it as a service
+
+The demo needs Docker and Python, with no AWS account. See [deploy/README.md](deploy/README.md) for the four commands, the API, the roles and what is still missing. The rest of this page covers the command line.
 
 ## Setup
 
@@ -123,10 +127,10 @@ Copy a file in `profiles/` and edit its issue types, components, keywords and pa
 - **One main issue per review.** The other faults in a review are not reported by the classifier.
 - **Prompt injection is not fully prevented.** The schema limits what a malicious review can change to valid labels, but it could still pick the wrong ones.
 - **Redaction is by pattern only.** Names and unusual formats are not detected.
-- **Reviewers are identified by operating system user name**, not a verified login. The audit log detects tampering but cannot prevent it.
+- **On the command line, reviewers are identified by operating system user name**, not a verified login. The service uses single sign-on. The audit log detects tampering but cannot prevent it.
 - **CSV output is not hardened against spreadsheet formulas.** Take care opening untrusted reviews in Excel.
-- **Reviews are processed one at a time, and results are saved at the end.** An interrupted run loses its progress.
-- There is no web app, API, access control or enforced retention. Only `classifier.py` runs and review decisions are audited.
+- **On the command line, results are saved at the end.** An interrupted run loses its progress. The service saves each review as it finishes.
+- The command line has no access control or enforced retention. The service has both, but no web page for reviewers.
 
 ## Tests
 
@@ -137,10 +141,19 @@ python -m pytest
 
 The tests replace Bedrock with a fake, so they need no AWS account and cost nothing. They check behaviour, not classification quality.
 
-To change a dependency, edit the `.in` file and regenerate both lock files:
+The service tests are skipped unless `TEST_DATABASE_URL` points to a **throwaway** PostgreSQL. They erase everything in it:
+
+```bash
+docker run -d --rm --name review-defects-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:16-alpine
+```
+
+Then set `TEST_DATABASE_URL` to `postgresql+psycopg://postgres:test@127.0.0.1:55432/postgres`.
+
+To change a dependency, edit the `.in` file and regenerate the lock files:
 
 ```bash
 uv pip compile --universal --python-version 3.11 requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.11 --generate-hashes -c requirements.txt requirements-service.in -o requirements-service.txt
 uv pip compile --universal --python-version 3.11 -c requirements.txt requirements-dev.in -o requirements-dev.txt
 ```
 

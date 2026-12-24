@@ -1,0 +1,12 @@
+*
+!requirements-service.txt
+!analyzer_enhanced.py
+!classifier.py
+!config.py
+!governance.py
+!privacy.py
+!profiles.py
+!reviews.py
+!profiles
+!service
+**/__pycache__

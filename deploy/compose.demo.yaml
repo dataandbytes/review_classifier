@@ -1,0 +1,23 @@
+# DEMO ONLY. Replaces the sign-in provider and Amazon Bedrock with the stand-ins in dev/stubs.py.
+# The stand-in model does not read reviews, so its labels mean nothing.
+services:
+  stubs:
+    image: review-defects:local
+    command: ["python", "/dev-tools/stubs.py"]
+    volumes: ["../dev:/dev-tools:ro", "../samples:/samples:ro"]
+    ports: ["127.0.0.1:18081:9000"]
+    depends_on:
+      setup: {condition: service_completed_successfully}
+  api:
+    environment:
+      OIDC_ISSUER: http://stubs:9000
+      OIDC_AUDIENCE: review-api
+      OIDC_JWKS_URL: http://stubs:9000/keys
+      ALLOW_INSECURE_OIDC: "true"
+      ENABLE_DOCS: "true"
+  worker:
+    environment:
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: http://stubs:9000
+      AWS_BEARER_TOKEN_BEDROCK: !reset null  # never send a real key to the stand-in
+      AWS_ACCESS_KEY_ID: demo-not-a-key
+      AWS_SECRET_ACCESS_KEY: demo-not-a-secret

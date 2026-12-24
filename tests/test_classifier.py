@@ -26,6 +26,7 @@ class FakeBedrock:
 
     class meta:
         region_name = "us-east-1"
+        endpoint_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
 
     def __init__(self, *replies, ping=None):
         self.replies, self.ping, self.requests = list(replies), ping, []
@@ -186,3 +187,18 @@ def test_cli_explains_a_missing_region(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(c.boto3, "client", no_region)
     assert run_main(monkeypatch, tmp_path)[0] == 1
     assert "region" in capsys.readouterr().out
+
+
+def test_aws_region_is_honoured(monkeypatch):
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    assert c.ReviewClassifier().client.meta.region_name == "eu-west-1"
+
+
+def test_an_empty_region_is_an_error(monkeypatch, tmp_path):
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("AWS_REGION", "")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
+    monkeypatch.setattr(c.boto3, "DEFAULT_SESSION", None)  # it remembers the config file it first read
+    with pytest.raises(c.LLMError, match="region"):
+        c.ReviewClassifier().client

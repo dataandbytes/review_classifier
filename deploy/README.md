@@ -1,0 +1,76 @@
+# Running the service
+
+The service is the same classifier behind an HTTP API, with PostgreSQL, background workers and single sign-on.
+
+```
+sign-in provider --token--> client --> API --> PostgreSQL <-- workers --> Amazon Bedrock
+                                        |     (jobs, queue, audit log)
+                                   Prometheus
+```
+
+## Try the demo
+
+This needs Docker, and Python for one command. A stand-in replaces Amazon Bedrock and always answers "No Issue", so **the demo's labels mean nothing**. It shows the workflow, not the quality.
+
+```bash
+docker build -t review-defects:local .
+python deploy/make_env.py
+docker compose -f deploy/compose.yaml -f deploy/compose.demo.yaml up -d --wait
+docker compose -f deploy/compose.yaml -f deploy/compose.demo.yaml exec stubs python /dev-tools/demo.py
+```
+
+`make_env.py` writes random database passwords to `deploy/.env`, which Git ignores. The API's own documentation is at http://127.0.0.1:18080/docs. To remove the demo and its data, run the same `docker compose` command with `down -v`.
+
+If the build fails with `CERTIFICATE_VERIFY_FAILED`, antivirus or a company proxy is inspecting HTTPS. Add `--secret id=ca_bundle,src=FILE` to `docker build`, where `FILE` holds its root certificate. If the demo stops with a timeout, run it again.
+
+## Run it for real
+
+1. Build with `--build-arg GIT_COMMIT=$(git rev-parse HEAD)`, so results record the code version.
+2. Register an API with your sign-in provider, and set the values below in `deploy/.env` or your platform's secret store.
+3. Give the workers an AWS role with [the Bedrock policy](../infra/bedrock-policy.json). Leave `AWS_BEARER_TOKEN_BEDROCK` unset, not empty.
+4. Run `python -m service.setup_db` as the database owner at each release. Then start the API and workers, which use a restricted account.
+5. Put a TLS proxy in front of port 8000. Keep port 9100 (metrics) on a private network, because it has no sign-in.
+
+| Setting | Used by | Meaning |
+|---|---|---|
+| `DATABASE_URL` | all | `postgresql+psycopg://user:password@host/database` |
+| `APP_DB_USER`, `APP_DB_PASSWORD` | setup | The restricted account to create |
+| `OIDC_ISSUER`, `OIDC_AUDIENCE`, `OIDC_JWKS_URL` | API | From your sign-in provider. Must use https |
+| `OIDC_ROLES_CLAIM` | API | Token field that lists roles (default `roles`) |
+| `BEDROCK_MODEL_ID`, `AWS_REGION` | worker | Model and region |
+| `RETENTION_DAYS` | worker | Erase finished jobs after this many days (Compose: 90; otherwise off) |
+| `MAX_ATTEMPTS` | worker | Tries per review before falling back to the rules (default 12, about 3 hours) |
+
+`ALLOW_INSECURE_OIDC` and `ENABLE_DOCS` are for the demo.
+
+## API
+
+| Route | Role | Purpose |
+|---|---|---|
+| `POST /v1/jobs` | submitter | Send up to 1,000 reviews. Send an `Idempotency-Key` header to make retries safe |
+| `GET /v1/jobs/{id}` | submitter, reviewer, auditor | Progress, versions used and current errors |
+| `GET /v1/jobs/{id}/results` | submitter, reviewer, auditor | Results, with human decisions merged in |
+| `GET /v1/queue`, `GET /v1/queue/{id}` | reviewer | Results waiting for a person |
+| `POST /v1/queue/{id}/decision` | reviewer | Confirm or override |
+| `GET /v1/audit/verify` | auditor | Check the audit log |
+| `POST /v1/erasures` | admin | Erase one review everywhere in the database |
+| `GET /healthz`, `GET /readyz` | none | Health checks |
+
+Submitters only see their own jobs. A person can hold several roles.
+
+## When things fail
+
+- **Bedrock is throttled or down:** reviews wait and are retried, for about three hours. After that the rules answer, and a person must check.
+- **A worker dies:** its review is picked up again within 15 minutes. Finished reviews are never repeated.
+- **The database restarts:** workers and the API reconnect.
+
+[alerts.yml](alerts.yml) has Prometheus alerts for these cases, for review backlogs, and for errors found in the random sample. The rules have not been loaded into a live Prometheus, and the thresholds need agreeing.
+
+## Not done yet
+
+- **Never run on AWS, with a real sign-in provider or with Nova.** It has been tested on one machine with stand-ins.
+- No reviewer web page: reviewers use the API.
+- No rate limits per user, backups, high availability, load test or image vulnerability scan.
+- No database migrations. A release that changes tables will need them.
+- Erasure does not reach database backups, or results that someone already downloaded.
+- Any reviewer can decide any item, including from a job they sent.

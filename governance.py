@@ -1,8 +1,10 @@
-"""Audit log and human review queue in one SQLite file.
+"""Audit log and human review queue.
+
+Works on SQLite (command line) and PostgreSQL (service).
 
 The audit log is append-only and hash-chained, so edits and gaps are detectable.
-It is not tamper-proof: someone who can write to the file could rebuild the whole
-chain, or drop the newest entries. Keep a copy of the latest hash elsewhere.
+It is not tamper-proof: someone with owner access to the database could rebuild the
+whole chain, or drop the newest entries. Keep a copy of the latest hash elsewhere.
 
 Human decisions exist only as audit entries, so they get the same protection.
 """
@@ -11,31 +13,68 @@ import getpass
 import hashlib
 import json
 import os
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import (
+    Column, Connection, Engine, Index, Integer, MetaData, String, Table, Text, UniqueConstraint,
+    create_engine, delete, event, insert, select, text, update,
+)
 
 DEFAULT_DB = os.environ.get("GOVERNANCE_DB", "governance.db")
 GENESIS = "0" * 64
+AUDIT_LOCK = 7_301_945  # any fixed number; writers take this Postgres lock in turn
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS audit (
-    seq INTEGER PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL,
-    details TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL
-);
-CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
-    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
-CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
-    BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
-CREATE TABLE IF NOT EXISTS queue (
-    item_id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, position INTEGER NOT NULL,
-    review_id TEXT NOT NULL, created_at TEXT NOT NULL, reasons TEXT NOT NULL,
-    result TEXT NOT NULL, labels TEXT NOT NULL, UNIQUE (run_id, position)
-);
-"""
+metadata = MetaData()
+
+audit = Table(
+    "audit", metadata,
+    Column("seq", Integer, primary_key=True, autoincrement=False),
+    Column("at", String, nullable=False),
+    Column("actor", String, nullable=False),
+    Column("event", String, nullable=False),
+    Column("run_id", String),
+    Column("details", Text, nullable=False),
+    Column("prev_hash", String(64), nullable=False),
+    Column("hash", String(64), nullable=False),
+    Index("audit_by_event", "event", "run_id"),
+)
+
+queue = Table(
+    "queue", metadata,
+    Column("item_id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String, nullable=False),
+    Column("position", Integer, nullable=False),
+    Column("review_id", String, nullable=False, index=True),
+    Column("created_at", String, nullable=False),
+    Column("reasons", Text, nullable=False),
+    Column("result", Text, nullable=False),
+    Column("labels", Text, nullable=False),
+    Column("decided_seq", Integer, index=True),  # the audit entry holding the latest decision
+    UniqueConstraint("run_id", "position"),
+    sqlite_autoincrement=True,
+)
+
+SQLITE_GUARDS = [
+    f"CREATE TRIGGER IF NOT EXISTS audit_no_{op.lower()} BEFORE {op} ON audit "
+    "BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END" for op in ("UPDATE", "DELETE")
+]
+POSTGRES_GUARDS = [
+    "CREATE OR REPLACE FUNCTION audit_append_only() RETURNS trigger LANGUAGE plpgsql AS "
+    "$$ BEGIN RAISE EXCEPTION 'the audit log is append-only'; END $$",
+    "CREATE OR REPLACE TRIGGER audit_guard BEFORE UPDATE OR DELETE OR TRUNCATE ON audit "
+    "FOR EACH STATEMENT EXECUTE FUNCTION audit_append_only()",
+]
 
 
 class GovernanceError(ValueError):
+    """The request is not valid."""
+
+
+class NotFound(GovernanceError):
+    pass
+
+
+class AlreadyDecided(GovernanceError):
     pass
 
 
@@ -51,129 +90,195 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def days_ago(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds")
+
+
+def make_engine(target: str) -> Engine:
+    """Accept a SQLAlchemy URL, or a path to a SQLite file."""
+    engine = create_engine(target if "://" in target else f"sqlite:///{target}", pool_pre_ping=True)
+    if engine.dialect.name == "sqlite":
+        @event.listens_for(engine, "connect")
+        def on_connect(connection, _):
+            connection.isolation_level = None  # let the BEGIN below control transactions
+            connection.execute("PRAGMA busy_timeout = 30000")
+            connection.execute("PRAGMA secure_delete = ON")
+
+        @event.listens_for(engine, "begin")
+        def on_begin(connection):
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+    return engine
+
+
+def create_schema(engine: Engine):
+    metadata.create_all(engine)
+    guards = SQLITE_GUARDS if engine.dialect.name == "sqlite" else POSTGRES_GUARDS
+    with engine.begin() as conn:
+        for statement in guards:
+            conn.execute(text(statement))
+
+
 class Store:
-    def __init__(self, path: str = DEFAULT_DB, actor: str | None = None):
+    """Every write happens inside a transaction that the caller can extend.
+
+    On Postgres the audit lock is always taken last, in append(). Keeping that order
+    everywhere is what prevents deadlocks.
+    """
+
+    def __init__(self, target: str | Engine = DEFAULT_DB, actor: str | None = None):
         self.actor = actor or getpass.getuser()
-        self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA secure_delete = ON")
-        self.db.executescript(_SCHEMA)
+        self.engine = target if isinstance(target, Engine) else make_engine(target)
+        if self.engine.dialect.name == "sqlite":
+            create_schema(self.engine)
 
     def close(self):
-        self.db.close()
-
-    @contextmanager
-    def transaction(self):
-        """All or nothing. Takes the write lock first, so parallel runs cannot fork the chain."""
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
-        self.db.execute("COMMIT")
+        self.engine.dispose()
 
     # --- audit log -----------------------------------------------------------
 
     @staticmethod
-    def _hash(seq, at, actor, event, details, prev_hash) -> str:
-        return sha256(canonical([seq, at, actor, event, details, prev_hash]))
+    def _hash(row: dict) -> str:
+        return sha256(canonical([row[k] for k in ("seq", "at", "actor", "event", "run_id", "details", "prev_hash")]))
 
-    def _append(self, event: str, details: dict):
-        last = self.db.execute("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
-        seq, prev = (last["seq"] + 1, last["hash"]) if last else (1, GENESIS)
-        row = (seq, now(), self.actor, event, canonical(details), prev)
-        self.db.execute("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?)", (*row, self._hash(*row)))
+    def append(self, conn: Connection, event_name: str, details: dict, run_id: str | None = None,
+               actor: str | None = None) -> int:
+        if conn.dialect.name == "postgresql":
+            conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": AUDIT_LOCK})
+        last = conn.execute(select(audit.c.seq, audit.c.hash).order_by(audit.c.seq.desc()).limit(1)).first()
+        row = {"seq": last.seq + 1 if last else 1, "at": now(), "actor": actor or self.actor, "event": event_name,
+               "run_id": run_id, "details": canonical(details), "prev_hash": last.hash if last else GENESIS}
+        conn.execute(insert(audit).values(**row, hash=self._hash(row)))
+        return row["seq"]
 
-    def record(self, event: str, details: dict):
-        with self.transaction():
-            self._append(event, details)
+    def record(self, event_name: str, details: dict, run_id: str | None = None, actor: str | None = None):
+        with self.engine.begin() as conn:
+            self.append(conn, event_name, details, run_id, actor)
 
-    def events(self, event: str) -> list[dict]:
-        rows = self.db.execute("SELECT * FROM audit WHERE event = ? ORDER BY seq", (event,))
-        return [{**dict(r), "details": json.loads(r["details"])} for r in rows]
+    def events(self, event_name: str, run_id: str | None = None) -> list[dict]:
+        query = select(audit).where(audit.c.event == event_name).order_by(audit.c.seq)
+        if run_id is not None:
+            query = query.where(audit.c.run_id == run_id)
+        with self.engine.begin() as conn:
+            return [{**r, "details": json.loads(r["details"])} for r in conn.execute(query).mappings()]
 
     def verify(self) -> tuple[int, str]:
         """Return (entries, latest hash), or raise if the chain is broken."""
         prev, count = GENESIS, 0
-        for count, r in enumerate(self.db.execute("SELECT * FROM audit ORDER BY seq"), 1):
-            expected = self._hash(r["seq"], r["at"], r["actor"], r["event"], r["details"], prev)
-            if r["seq"] != count or r["prev_hash"] != prev or r["hash"] != expected:
-                raise GovernanceError(f"The audit log was altered at or before entry {r['seq']}")
-            prev = r["hash"]
+        with self.engine.begin() as conn:
+            for count, r in enumerate(conn.execute(select(audit).order_by(audit.c.seq)).mappings(), 1):
+                if r["seq"] != count or r["prev_hash"] != prev or r["hash"] != self._hash(r):
+                    raise GovernanceError(f"The audit log was altered at or before entry {r['seq']}")
+                prev = r["hash"]
         return count, prev
 
+    def has_hash(self, value: str) -> bool:
+        with self.engine.begin() as conn:
+            return conn.execute(select(audit.c.seq).where(audit.c.hash == value)).first() is not None
+
     # --- review queue --------------------------------------------------------
+
+    @staticmethod
+    def enqueue(conn: Connection, run_id: str, position: int, result: dict, labels: dict):
+        content = {k: v for k, v in result.items() if k != "raw_response"}
+        conn.execute(insert(queue).values(
+            run_id=run_id, position=position, review_id=result["review_id"], created_at=now(),
+            reasons=canonical(result["review_reasons"]), result=canonical(content), labels=canonical(labels)))
 
     def finish_run(self, run_id: str, results: list[dict], labels: dict, details: dict) -> int:
         """Queue every pending result and log the end of the run, in one transaction."""
         pending = [(i, r) for i, r in enumerate(results) if r["review_status"] == "pending"]
-        with self.transaction():
+        with self.engine.begin() as conn:
             for position, r in pending:
-                content = {k: v for k, v in r.items() if k != "raw_response"}
-                self.db.execute(
-                    "INSERT INTO queue (run_id, position, review_id, created_at, reasons, result, labels) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (run_id, position, r["review_id"], now(), canonical(r["review_reasons"]),
-                     canonical(content), canonical(labels)))
-            self._append("run_finished", {"run_id": run_id, "queued": len(pending), **details})
+                self.enqueue(conn, run_id, position, r, labels)
+            self.append(conn, "run_finished", {"queued": len(pending), **details}, run_id)
         return len(pending)
 
-    def decisions(self) -> dict[tuple[str, int], dict]:
-        """Latest decision for each (run_id, position)."""
-        return {(d["details"]["run_id"], d["details"]["position"]):
-                {**d["details"], "reviewer": d["actor"], "at": d["at"]} for d in self.events("review_decided")}
+    def decisions(self, run_id: str) -> dict[int, dict]:
+        """Latest decision for each position in a run."""
+        return {d["details"]["position"]: {**d["details"], "reviewer": d["actor"], "at": d["at"]}
+                for d in self.events("review_decided", run_id)}
 
-    def items(self) -> list[dict]:
-        decided = self.decisions()
-        out = []
-        for r in self.db.execute("SELECT * FROM queue ORDER BY item_id"):
-            item = {**dict(r), **{k: json.loads(r[k]) for k in ("reasons", "result", "labels")}}
-            item["decision"] = decided.get((item["run_id"], item["position"]))
-            out.append(item)
-        return out
+    @staticmethod
+    def _items(conn: Connection, query) -> list[dict]:
+        joined = query.add_columns(audit.c.actor.label("d_actor"), audit.c.at.label("d_at"),
+                                   audit.c.details.label("d_details"))
+        items = []
+        for r in conn.execute(joined).mappings():
+            item = {k: r[k] for k in ("item_id", "run_id", "position", "review_id", "created_at")}
+            item |= {k: json.loads(r[k]) for k in ("reasons", "result", "labels")}
+            item["decision"] = ({**json.loads(r["d_details"]), "reviewer": r["d_actor"], "at": r["d_at"]}
+                                if r["d_details"] else None)
+            items.append(item)
+        return items
 
-    def item(self, item_id: int) -> dict:
-        found = next((i for i in self.items() if i["item_id"] == item_id), None)
+    @staticmethod
+    def _query():
+        return select(queue).select_from(queue.outerjoin(audit, queue.c.decided_seq == audit.c.seq)).order_by(queue.c.item_id)
+
+    def items(self, pending_only: bool = False, after: int = 0, limit: int | None = None) -> list[dict]:
+        query = self._query().where(queue.c.item_id > after).limit(limit)
+        if pending_only:
+            query = query.where(queue.c.decided_seq.is_(None))
+        with self.engine.begin() as conn:
+            return self._items(conn, query)
+
+    def item(self, item_id: int, conn: Connection | None = None) -> dict:
+        if conn is None:
+            with self.engine.begin() as conn:
+                return self.item(item_id, conn)
+        found = self._items(conn, self._query().where(queue.c.item_id == item_id))
         if not found:
-            raise GovernanceError(f"There is no queue item {item_id}")
-        return found
+            raise NotFound(f"There is no queue item {item_id}")
+        return found[0]
 
-    def decide(self, item_id: int, changes: dict, reason: str = "", revise: bool = False) -> dict:
+    def decide(self, item_id: int, changes: dict, reason: str = "", revise: bool = False,
+               actor: str | None = None) -> dict:
         """Confirm the labels (no changes) or override some of them."""
-        with self.transaction():
-            item = self.item(item_id)
+        with self.engine.begin() as conn:
+            # Lock the row, so two reviewers cannot both be first.
+            conn.execute(select(queue.c.item_id).where(queue.c.item_id == item_id).with_for_update())
+            item = self.item(item_id, conn)
             if item["decision"] and not revise:
-                raise GovernanceError(f"Item {item_id} was already decided by {item['decision']['reviewer']}. "
-                                      "Use --revise to replace that decision")
+                raise AlreadyDecided(f"Item {item_id} was already decided by {item['decision']['reviewer']}. "
+                                     "Ask to revise it to replace that decision")
             if changes and not reason.strip():
                 raise GovernanceError("An override needs a reason")
             for name, value in changes.items():
                 if name not in item["labels"]:
                     raise GovernanceError(f"Unknown field '{name}'. Use one of: {', '.join(item['labels'])}")
-                if value not in item["labels"][name]:
+                # The type check stops 1 and 0 passing as true and false.
+                if not any(value == v and type(value) is type(v) for v in item["labels"][name]):
                     raise GovernanceError(f"'{value}' is not valid for {name}. Use one of: "
                                           + ", ".join(map(str, item["labels"][name])))
             empty = [f for f in item["labels"] if changes.get(f, item["result"][f]) is None]
             if empty:
                 raise GovernanceError(f"The model gave no answer, so set every field. Missing: {', '.join(empty)}")
             details = {
-                "item_id": item_id, "run_id": item["run_id"], "position": item["position"],
-                "review_id": item["review_id"], "decision": "overridden" if changes else "confirmed",
+                "item_id": item_id, "position": item["position"], "review_id": item["review_id"],
+                "decision": "overridden" if changes else "confirmed",
                 "changes": {f: {"from": item["result"][f], "to": v} for f, v in changes.items()}, "reason": reason,
             }
-            self._append("review_decided", details)
+            seq = self.append(conn, "review_decided", details, item["run_id"], actor)
+            conn.execute(update(queue).where(queue.c.item_id == item_id).values(decided_seq=seq))
         return details
 
     def purge(self, older_than_days: int | None = None, review_id: str | None = None) -> int:
         """Delete review text from the queue. Decisions stay in the audit log, without the text."""
-        cutoff = None
-        if older_than_days is not None:
-            cutoff = (datetime.now(timezone.utc) - timedelta(days=older_than_days)).isoformat(timespec="milliseconds")
-        with self.transaction():
-            ids = [i["item_id"] for i in self.items()
-                   if (review_id is not None and i["review_id"] == review_id)
-                   or (cutoff is not None and i["decision"] and i["created_at"] < cutoff)]
-            self.db.executemany("DELETE FROM queue WHERE item_id = ?", [(i,) for i in ids])
-            self._append("queue_purged", {"items": len(ids), "older_than_days": older_than_days, "review_id": review_id})
-        return len(ids)
+        if (older_than_days is None) == (review_id is None):
+            raise GovernanceError("Give either an age or a review ID")
+        if review_id is not None:
+            which = queue.c.review_id == review_id
+        else:
+            which = queue.c.decided_seq.is_not(None) & (queue.c.created_at < days_ago(older_than_days))
+        with self.engine.begin() as conn:
+            count = conn.execute(delete(queue).where(which)).rowcount
+            self.append(conn, "queue_purged", {"items": count, "older_than_days": older_than_days, "review_id": review_id})
+        return count
+
+
+def apply_decision(result: dict, decision: dict | None) -> dict:
+    """Return the result with a person's decision merged in."""
+    if not decision:
+        return result
+    return {**result, **{f: c["to"] for f, c in decision["changes"].items()}, "review_status": decision["decision"],
+            "reviewer": decision["reviewer"], "reviewed_at": decision["at"], "review_reason": decision["reason"]}

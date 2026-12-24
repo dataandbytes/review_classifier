@@ -1,12 +1,13 @@
 import json
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from sqlalchemy import text as sql_text
+from sqlalchemy.exc import DBAPIError
 
 import classifier as c
 import review_queue
-from governance import GovernanceError, Store
+from governance import AlreadyDecided, GovernanceError, Store
 from privacy import redact
 from tests.test_classifier import REVIEW, VALID, bedrock  # noqa: F401  (fixture)
 
@@ -41,51 +42,50 @@ def test_leaves_ordinary_text_alone(text):
 
 # --- audit log ---------------------------------------------------------------
 
-@pytest.fixture
-def store(tmp_path):
-    s = Store(str(tmp_path / "g.db"), actor="ann")
-    yield s
-    s.close()
-
-
 def test_chain_verifies_and_refuses_edits(store):
     for i in range(3):
         store.record("x", {"i": i})
     assert store.verify()[0] == 3
     for sql in ("UPDATE audit SET actor = 'eve'", "DELETE FROM audit"):
-        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
-            store.db.execute(sql)
+        with pytest.raises(DBAPIError, match="append-only"), store.engine.begin() as conn:
+            conn.execute(sql_text(sql))
 
 
 @pytest.mark.parametrize("sql", [
-    "UPDATE audit SET details = '{\"i\": 9}' WHERE seq = 2", "UPDATE audit SET actor = 'eve' WHERE seq = 2",
-    "DELETE FROM audit WHERE seq = 2", "DELETE FROM audit WHERE seq = 1",
+    "UPDATE audit SET details = '9' WHERE seq = 2", "UPDATE audit SET actor = 'eve' WHERE seq = 2",
+    "UPDATE audit SET run_id = 'r' WHERE seq = 2", "DELETE FROM audit WHERE seq = 2", "DELETE FROM audit WHERE seq = 1",
 ])
 def test_tampering_is_detected(store, sql):
     for i in range(3):
         store.record("x", {"i": i})
-    store.db.execute("DROP TRIGGER audit_no_update")
-    store.db.execute("DROP TRIGGER audit_no_delete")
-    store.db.execute(sql)
+    drop = (["DROP TRIGGER audit_guard ON audit"] if store.engine.dialect.name == "postgresql"
+            else ["DROP TRIGGER audit_no_update", "DROP TRIGGER audit_no_delete"])
+    with store.engine.begin() as conn:
+        for statement in [*drop, sql]:
+            conn.execute(sql_text(statement))
     with pytest.raises(GovernanceError, match="altered"):
         store.verify()
 
 
-def test_parallel_writers_do_not_break_the_chain(tmp_path):
-    path = str(tmp_path / "g.db")
-    Store(path).close()
-
-    def write(n):
-        s = Store(path)
-        for i in range(10):
-            s.record("x", {"n": n, "i": i})
-        s.close()
-
+def test_parallel_writers_do_not_break_the_chain(store):
     with ThreadPoolExecutor(6) as pool:
-        list(pool.map(write, range(6)))
-    s = Store(path)
-    assert s.verify()[0] == 60
-    s.close()
+        list(pool.map(lambda n: [store.record("x", {"n": n, "i": i}) for i in range(10)], range(6)))
+    assert store.verify()[0] == 60
+
+
+def test_two_reviewers_cannot_both_be_first(store):
+    row = {**result(status="ok").to_dict(), **{k: v for k, v in VALID.items() if k != "confidence"},
+           "review_status": "pending", "review_reasons": ["random sample"]}
+    store.finish_run("r", [row], {"severity": ["Critical", "Minor"]}, {})
+
+    def decide(name):
+        try:
+            return store.decide(1, {}, actor=name)["decision"]
+        except AlreadyDecided:
+            return "refused"
+
+    with ThreadPoolExecutor(4) as pool:
+        assert sorted(pool.map(decide, "abcd")) == ["confirmed", "refused", "refused", "refused"]
 
 
 # --- routing -----------------------------------------------------------------

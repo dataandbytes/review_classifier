@@ -10,7 +10,7 @@ Every result carries a status:
 
 import argparse
 import json
-import sqlite3
+import os
 import subprocess
 import uuid
 from collections import Counter
@@ -23,6 +23,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, create_model
+from sqlalchemy.exc import SQLAlchemyError
 from tqdm import tqdm
 
 from analyzer_enhanced import EnhancedAnalysisResult, EnhancedAnalyzer
@@ -44,9 +45,10 @@ SEVERITY_RANK = {"None": 1, "Minor": 2, "Major": 3, "Critical": 4}
 class LLMError(Exception):
     """The LLM gave no usable answer."""
 
-    def __init__(self, message: str, raw_response: str | None = None):
+    def __init__(self, message: str, raw_response: str | None = None, retryable: bool = False):
         super().__init__(message)
         self.raw_response = raw_response
+        self.retryable = retryable  # trouble with the service or our access to it, not with this review
 
 
 class InvalidOutput(LLMError):
@@ -122,10 +124,25 @@ def review_reasons(result: ClassificationResult, run_id: str) -> list[str]:
     return reasons
 
 
+def route(result: ClassificationResult, run_id: str):
+    """Mark whether a person must check this result."""
+    result.review_reasons = review_reasons(result, run_id)
+    result.review_status = "pending" if result.review_reasons else "not_required"
+
+
+def failed_result(review: dict, error: Exception) -> ClassificationResult:
+    return ClassificationResult(
+        review_id=review.get("id", "unknown"), title=review.get("title", ""), text=review.get("text", ""),
+        rating=review.get("rating"), date=review.get("date", ""), status=FAILED, error=f"{type(error).__name__}: {error}")
+
+
 def code_version() -> dict:
     """Identify the code by content, and by Git commit when there is one."""
     root = Path(__file__).parent
-    files = {p.name: sha256(p.read_bytes()) for p in sorted(root.glob("*.py"))}
+    files = {p.relative_to(root).as_posix(): sha256(p.read_bytes())
+             for p in sorted([*root.glob("*.py"), *root.glob("service/*.py")])}
+    if commit := os.environ.get("GIT_COMMIT"):  # set when the container image is built
+        return {"code_sha256": sha256(canonical(files)), "git_commit": commit, "uncommitted_changes": None}
     try:
         def git(*args):
             return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=True).stdout.strip()
@@ -139,7 +156,8 @@ class ReviewClassifier:
     def __init__(self, model: str = BEDROCK_MODEL_ID, region: str | None = None,
                  use_hybrid: bool = True, profile: Profile | None = None, client=None):
         self.model = model
-        self._client, self._region = client, region
+        # boto3 itself ignores AWS_REGION, which is the name AWS's own platforms set.
+        self._client, self._region = client, region or os.environ.get("AWS_REGION") or None
         self.use_hybrid = use_hybrid
         self.profile = profile or load_profile(DEFAULT_PROFILE)
         self.rules = EnhancedAnalyzer(self.profile)
@@ -169,6 +187,7 @@ class ReviewClassifier:
         prompt = [SYSTEM_PROMPT, self._build_prompt(blank), self._tool_config(), self._options()]
         return {
             "provider": "Amazon Bedrock", "model": self.model, "region": self.client.meta.region_name,
+            "endpoint": self.client.meta.endpoint_url,
             "profile": self.profile.name, "profile_sha256": sha256(canonical(asdict(self.profile))),
             "prompt_sha256": sha256(canonical(prompt)), "mode": "hybrid" if self.use_hybrid else "llm_only",
             "review_policy": REVIEW_POLICY, **code_version(),
@@ -226,9 +245,10 @@ class ReviewClassifier:
             response = self.client.converse(modelId=self.model, **request)
         except ClientError as e:
             error = e.response.get("Error", {})
-            raise LLMError(f"Bedrock refused the request: {error.get('Code')}: {error.get('Message')}") from e
+            raise LLMError(f"Bedrock refused the request: {error.get('Code')}: {error.get('Message')}",
+                           retryable=error.get("Code") != "ValidationException") from e
         except BotoCoreError as e:
-            raise LLMError(f"Bedrock request failed: {type(e).__name__}: {e}") from e
+            raise LLMError(f"Bedrock request failed: {type(e).__name__}: {e}", retryable=True) from e
         usage = response.get("usage", {})
         self.tokens.update(input=usage.get("inputTokens", 0), output=usage.get("outputTokens", 0))
         self.last_request_id = response.get("ResponseMetadata", {}).get("RequestId")
@@ -268,8 +288,11 @@ class ReviewClassifier:
                 if attempt == MAX_ATTEMPTS:
                     raise
 
-    def classify(self, review: dict) -> ClassificationResult:
-        """Classify one review in the shape returned by reviews.load_reviews."""
+    def classify(self, review: dict, raise_retryable: bool = False) -> ClassificationResult:
+        """Classify one review in the shape returned by reviews.load_reviews.
+
+        With raise_retryable, service trouble raises LLMError so the caller can try again later.
+        """
         start = perf_counter()
         self.last_request_id = None
         rules = self.rules.analyze(review)
@@ -280,6 +303,8 @@ class ReviewClassifier:
         try:
             llm, raw = self._ask_llm(review)
         except LLMError as e:
+            if raise_retryable and e.retryable:
+                raise
             values = {}
             if self.use_hybrid:
                 values = {**self._rule_values(rules), "reasoning": "Rules only: the LLM gave no usable answer"}
@@ -341,12 +366,8 @@ class ReviewClassifier:
             try:
                 result = self.classify(review)
             except Exception as e:  # one bad review must not lose the batch
-                result = ClassificationResult(
-                    review_id=review.get("id", "unknown"), title=review.get("title", ""),
-                    text=review.get("text", ""), rating=review.get("rating"), date=review.get("date", ""),
-                    status=FAILED, error=f"{type(e).__name__}: {e}")
-            result.review_reasons = review_reasons(result, self.run_id)
-            result.review_status = "pending" if result.review_reasons else "not_required"
+                result = failed_result(review, e)
+            route(result, self.run_id)
             results.append(result)
             if on_result:
                 on_result(result)
@@ -439,8 +460,8 @@ def main() -> int:
                 "input_sha256": sha256(Path(args.input).read_bytes()), **classifier.versions(), **info}
     try:
         store = Store(args.db)
-        store.record("run_started", metadata)
-    except sqlite3.Error as e:
+        store.record("run_started", metadata, classifier.run_id)
+    except SQLAlchemyError as e:
         print(f"❌ Cannot write the audit log {args.db}, so nothing was run: {e}")
         return 1
 
@@ -452,7 +473,7 @@ def main() -> int:
     try:
         queued = store.finish_run(classifier.run_id, [r.to_dict() for r in results], classifier.labels(),
                                   {**outcome, "output": Path(args.output).name, "output_sha256": output_hash})
-    except sqlite3.Error as e:
+    except SQLAlchemyError as e:
         print(f"❌ Results were saved, but the review queue and audit log were not updated: {e}")
         return 1
     finally:

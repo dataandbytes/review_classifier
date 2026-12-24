@@ -75,6 +75,18 @@ def normalize_review(raw: dict, row: int) -> dict:
     }
 
 
+def prepare(rows: list[dict]) -> tuple[list[dict], dict]:
+    """Normalize and redact raw rows. Every review must pass through here first."""
+    normalized = [normalize_review(raw, i) for i, raw in enumerate(rows, 1)]
+    reviews = [r for r in normalized if r["text"]]
+    redactions = Counter()
+    for r in reviews:
+        for name in ("title", "text"):
+            r[name], found = redact(r[name])
+            redactions += found
+    return reviews, {"skipped_rows": len(normalized) - len(reviews), "redactions": dict(redactions)}
+
+
 def load_reviews(input_path: str) -> tuple[list[dict], dict]:
     """Return the reviews and {'skipped_rows': n, 'redactions': {type: n}}."""
     path = Path(input_path)
@@ -91,25 +103,17 @@ def load_reviews(input_path: str) -> tuple[list[dict], dict]:
     if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
         raise ValueError(f"{path.name}: expected a list of review objects")
 
-    normalized = [normalize_review(raw, i) for i, raw in enumerate(rows, 1)]
-    reviews = [r for r in normalized if r["text"]]
-    skipped = len(normalized) - len(reviews)
+    reviews, info = prepare(rows)
     if not reviews:
         raise ValueError(f"{path.name}: no reviews with text found (looked for a column named "
                          f"{', '.join(FIELD_NAMES['text'])})")
 
-    redactions = Counter()
-    for r in reviews:
-        for name in ("title", "text"):
-            r[name], found = redact(r[name])
-            redactions += found
-
     print(f"✓ Loaded {len(reviews)} reviews from {path.name}")
-    if redactions:
-        print("  Redacted: " + ", ".join(f"{n} {name}" for name, n in redactions.items()))
-    if skipped:
-        print(f"⚠️  Skipped {skipped} rows with no review text")
+    if info["redactions"]:
+        print("  Redacted: " + ", ".join(f"{n} {name}" for name, n in info["redactions"].items()))
+    if info["skipped_rows"]:
+        print(f"⚠️  Skipped {info['skipped_rows']} rows with no review text")
     duplicates = len(reviews) - len({r["id"] for r in reviews})
     if duplicates:
         print(f"⚠️  {duplicates} rows repeat an earlier review ID")
-    return reviews, {"skipped_rows": skipped, "redactions": dict(redactions)}
+    return reviews, info

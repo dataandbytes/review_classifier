@@ -34,12 +34,15 @@ python-dateutil==4.0.0
     #   pandas
 s3transfer==0.19.5
     # via boto3
+sqlalchemy==2.1.10
+    # via -r requirements.in
 tqdm==4.68.1
     # via -r requirements.in
 typing-extensions==4.16.0
     # via
     #   pydantic
     #   pydantic-core
+    #   sqlalchemy
     #   typing-inspection
 typing-inspection==0.4.5
     # via pydantic

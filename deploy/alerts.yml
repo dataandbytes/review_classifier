@@ -1,0 +1,28 @@
+# Prometheus alert rules. The thresholds are starting points: agree them with the service owner.
+groups:
+  - name: review-defects
+    rules:
+      - alert: ReviewsNotBeingClassified
+        expr: review_task_oldest_seconds > 3600
+        for: 10m
+        annotations: {summary: "A job has been unfinished for over an hour. Check the workers and Bedrock limits."}
+      - alert: BedrockFailing
+        expr: review_tasks_retrying > 0
+        for: 15m
+        annotations: {summary: "Bedrock calls keep failing. GET /v1/jobs/{id} shows the error."}
+      - alert: HumanReviewBacklog
+        expr: human_review_oldest_seconds > 86400
+        for: 10m
+        annotations: {summary: "A possible safety case has waited over a day for a person."}
+      - alert: SampleShowsMissedErrors
+        expr: human_decisions{decision="overridden",sampled="true"} / ignoring(decision) sum without(decision) (human_decisions{sampled="true"}) > 0.1
+        for: 1h
+        annotations: {summary: "People corrected over 10% of the random sample. Results that skip review may be wrong too."}
+      - alert: ApiErrors
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.05
+        for: 10m
+        annotations: {summary: "Over 5% of API requests are failing."}
+      - alert: MetricsMissing
+        expr: absent(human_review_pending)
+        for: 5m
+        annotations: {summary: "No metrics from the API. It or its database may be down."}
