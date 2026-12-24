@@ -2,6 +2,8 @@
 
 Compares rules, LLM and hybrid on the same reviews, using one LLM answer per review.
 
+**Amazon Nova: not evaluated yet.** The project now uses Nova 2 Lite. The result below is from an earlier build with Qwen3 14B, and is kept as the baseline to beat.
+
 **Human labels: not collected yet.** The only result so far, [report_intended_labels.md](report_intended_labels.md), scores the systems against the labels intended by the author of the synthetic reviews. One AI assistant wrote the reviews, their labels and the rules. Do not quote these numbers as real-world accuracy.
 
 ## What the first run suggests
@@ -33,6 +35,13 @@ python evaluate.py agree --profile quillmere_air_fryer labeling/labels_labeler_1
 python evaluate.py compare --profile quillmere_air_fryer --predictions evaluation/predictions_qwen3-14b.json --human labeling/labels_labeler_1.xlsx labeling/labels_labeler_2.xlsx --adjudicated labeling/adjudication.xlsx -o evaluation/report_human_labels.md
 ```
 
-To test another model, run `classifier.py` on the same reviews and pass its output to `--predictions`. Changing the rules does not need a new LLM run, because `compare` applies the current rules to the saved answers.
+## Evaluate Nova
+
+```bash
+python classifier.py --profile quillmere_air_fryer -i samples/quillmere_air_fryer_reviews.csv -o evaluation/predictions_nova-2-lite.json
+python evaluate.py compare --profile quillmere_air_fryer --predictions evaluation/predictions_nova-2-lite.json --intended samples/quillmere_air_fryer_reviews.csv -o evaluation/report_nova_intended_labels.md
+```
+
+The same two steps work for any other model. Changing the rules does not need a new LLM run, because `compare` applies the current rules to the saved answers.
 
 Human labels on synthetic reviews remove the author's bias from the labels, but not from the reviews. A claim about real accuracy still needs real reviews.

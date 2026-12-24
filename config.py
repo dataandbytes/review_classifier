@@ -46,9 +46,10 @@ RATING_SENTIMENT_MAP = {
     5.0: "Positive",
 }
 
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "phi4:latest")
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-REQUEST_TIMEOUT = 120  # seconds
+# The "us." profile keeps processing in US regions. "global." may route anywhere.
+BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "us.amazon.nova-2-lite-v1:0")
+REQUEST_TIMEOUT = 60  # seconds
+THROTTLE_ATTEMPTS = 5  # total tries for throttling and network errors, with backoff
 MAX_OUTPUT_TOKENS = 800
 DEFAULT_PROFILE = "water_filter"
 
@@ -85,5 +86,5 @@ CLASSIFICATION_PROMPT = """Analyze this {product} review and classify the main i
 - confidence: 0.0 to 1.0
 - reasoning: brief explanation
 
-Respond only with a JSON object containing exactly these fields.
+Record your answer by calling the record_classification tool once, with every field filled in.
 """

@@ -4,14 +4,15 @@ annotated-types==0.8.0
     # via
     #   -c requirements.txt
     #   pydantic
-certifi==2026.11.20
+boto3==1.45.8
     # via
     #   -c requirements.txt
-    #   requests
-charset-normalizer==3.5.3
+    #   -r requirements.in
+botocore==1.45.8
     # via
     #   -c requirements.txt
-    #   requests
+    #   boto3
+    #   s3transfer
 colorama==0.4.6 ; sys_platform == 'win32'
     # via
     #   -c requirements.txt
@@ -21,12 +22,13 @@ et-xmlfile==2.0.0
     # via
     #   -c requirements.txt
     #   openpyxl
-idna==3.22
-    # via
-    #   -c requirements.txt
-    #   requests
 iniconfig==2.3.1
     # via pytest
+jmespath==1.1.0
+    # via
+    #   -c requirements.txt
+    #   boto3
+    #   botocore
 numpy==2.4.6 ; python_full_version < '3.12'
     # via
     #   -c requirements.txt
@@ -62,11 +64,12 @@ pytest==9.1.1
 python-dateutil==4.0.0
     # via
     #   -c requirements.txt
+    #   botocore
     #   pandas
-requests==2.34.2
+s3transfer==0.19.5
     # via
     #   -c requirements.txt
-    #   -r requirements.in
+    #   boto3
 tqdm==4.68.1
     # via
     #   -c requirements.txt
@@ -89,4 +92,4 @@ tzdata==2026.6
 urllib3==2.8.1
     # via
     #   -c requirements.txt
-    #   requests
+    #   botocore

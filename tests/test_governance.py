@@ -8,7 +8,7 @@ import classifier as c
 import review_queue
 from governance import GovernanceError, Store
 from privacy import redact
-from tests.test_classifier import REVIEW, VALID, ollama  # noqa: F401  (fixture)
+from tests.test_classifier import REVIEW, VALID, bedrock  # noqa: F401  (fixture)
 
 CALM = {**VALID, "primary_category": "Positive Experience", "issue_type": "No Issue", "component": "System/Unit",
         "root_cause": "Unknown", "severity": "None", "sentiment": "Positive", "has_property_damage": False}
@@ -112,14 +112,14 @@ def test_about_ten_percent_of_the_rest_is_sampled():
 # --- whole flow --------------------------------------------------------------
 
 @pytest.fixture
-def flow(tmp_path, monkeypatch, ollama):  # noqa: F811
+def flow(tmp_path, monkeypatch, bedrock):  # noqa: F811
     db, source, out = tmp_path / "g.db", tmp_path / "in.json", tmp_path / "out.json"
     monkeypatch.setattr("governance.getpass.getuser", lambda: "ann")
 
     def classify(reviews, *replies):
-        fake = ollama(*replies)
+        fake = bedrock(*replies)
         source.write_text(json.dumps(reviews), encoding="utf-8")
-        monkeypatch.setattr("sys.argv", ["c", "-i", str(source), "-o", str(out), "--db", str(db), "--model", "phi4", "--no-progress"])
+        monkeypatch.setattr("sys.argv", ["c", "-i", str(source), "-o", str(out), "--db", str(db), "--no-progress"])
         return c.main(), fake
 
     def queue(*args):
@@ -139,10 +139,11 @@ def test_versions_are_stamped(flow):
     meta = read(flow.out)["metadata"]
     for key in ("run_id", "input_sha256", "prompt_sha256", "profile_sha256", "code_sha256", "review_policy", "started_at"):
         assert meta[key], key
-    assert "git_commit" in meta and "model_digest" in meta
+    assert "git_commit" in meta and meta["provider"] == "Amazon Bedrock"
 
 
-def test_prompt_and_profile_hashes_change_with_content(monkeypatch):
+def test_prompt_and_profile_hashes_change_with_content(monkeypatch, bedrock):  # noqa: F811
+    bedrock(VALID)
     before = c.ReviewClassifier().versions()
     other = c.ReviewClassifier(profile=c.load_profile("quillmere_air_fryer")).versions()
     monkeypatch.setattr(c, "SYSTEM_PROMPT", "changed")
@@ -155,7 +156,7 @@ def test_personal_data_never_reaches_the_model_the_files_or_the_log(flow):
     secret = "jo@example.com"
     _, fake = flow([{**REVIEW, "title": f"From {secret}", "text": f"It leaked, write to {secret}"}], VALID)
     assert flow.queue("decide", 1, "--set", "severity=Major", "--reason", f"asked {secret}") == 0
-    assert "[EMAIL]" in fake.payloads[0]["prompt"] and secret not in json.dumps(fake.payloads)
+    assert "[EMAIL]" in fake.requests[0]["messages"][0]["content"][0]["text"] and secret not in json.dumps(fake.requests)
     assert secret not in flow.out.read_text(encoding="utf-8")
     assert secret.encode() not in flow.db.read_bytes()
 
@@ -224,13 +225,9 @@ def test_purge_removes_text_but_keeps_the_decision(flow):
     assert read(final)["results"][0]["review_status"] == "confirmed"
 
 
-def test_nothing_runs_without_an_audit_log(flow, monkeypatch, tmp_path):
-    monkeypatch.setattr("sys.argv", ["c", "-i", str(tmp_path / "in.json"), "-o", str(flow.out), "--model", "phi4",
-                                     "--db", str(tmp_path / "missing" / "g.db")])
-    fake = None
-    (tmp_path / "in.json").write_text(json.dumps([REVIEW]), encoding="utf-8")
-    from tests.test_classifier import FakeOllama
-    fake = FakeOllama(json.dumps(VALID))
-    monkeypatch.setattr(c.requests, "get", fake.get)
-    monkeypatch.setattr(c.requests, "post", fake.post)
-    assert c.main() == 1 and fake.payloads == [] and not flow.out.exists()
+def test_nothing_runs_without_an_audit_log(flow, monkeypatch, tmp_path, bedrock):  # noqa: F811
+    fake = bedrock(VALID)
+    source = tmp_path / "in.json"
+    source.write_text(json.dumps([REVIEW]), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["c", "-i", str(source), "-o", str(flow.out), "--db", str(tmp_path / "missing" / "g.db")])
+    assert c.main() == 1 and fake.requests == [] and not flow.out.exists()

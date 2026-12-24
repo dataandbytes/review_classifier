@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Product review classifier: a local LLM (Ollama) cross-checked by rules.
+Product review classifier: an Amazon Nova model on Amazon Bedrock, cross-checked by rules.
 
 Every result carries a status:
   ok        the LLM returned valid output
@@ -19,21 +19,24 @@ from pathlib import Path
 from time import perf_counter
 from typing import Callable, Literal, Optional
 
-import requests
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError, create_model
 from tqdm import tqdm
 
 from analyzer_enhanced import EnhancedAnalysisResult, EnhancedAnalyzer
 from config import (
-    CLASSIFICATION_PROMPT, DEFAULT_PROFILE, MAX_OUTPUT_TOKENS, NO_ISSUE, OLLAMA_MODEL, OLLAMA_URL,
+    BEDROCK_MODEL_ID, CLASSIFICATION_PROMPT, DEFAULT_PROFILE, MAX_OUTPUT_TOKENS, NO_ISSUE,
     PRIMARY_CATEGORIES, RATING_SENTIMENT_MAP, REQUEST_TIMEOUT, REVIEW_POLICY, ROOT_CAUSES, SENTIMENTS,
-    SEVERITY_LEVELS, SYSTEM_PROMPT, WHOLE_UNIT,
+    SEVERITY_LEVELS, SYSTEM_PROMPT, THROTTLE_ATTEMPTS, WHOLE_UNIT,
 )
 from governance import DEFAULT_DB, Store, canonical, now, sha256
 from profiles import Profile, available_profiles, load_profile
 from reviews import load_reviews, use_utf8_output
 
 OK, FALLBACK, FAILED = "ok", "fallback", "failed"
+TOOL_NAME = "record_classification"
 MAX_ATTEMPTS = 2  # one retry when the output breaks the schema
 SEVERITY_RANK = {"None": 1, "Minor": 2, "Major": 3, "Critical": 4}
 
@@ -94,6 +97,7 @@ class ClassificationResult:
     reasoning: str = ""
     processing_time_seconds: float = 0.0
     raw_response: Optional[str] = None
+    request_id: Optional[str] = None        # AWS request ID, for matching with AWS logs
 
     review_reasons: list[str] = field(default_factory=list)
     review_status: str = "not_required"     # or "pending" until a person decides
@@ -132,40 +136,39 @@ def code_version() -> dict:
 
 
 class ReviewClassifier:
-    def __init__(self, model: str = OLLAMA_MODEL, base_url: str = OLLAMA_URL,
-                 use_hybrid: bool = True, profile: Profile | None = None):
+    def __init__(self, model: str = BEDROCK_MODEL_ID, region: str | None = None,
+                 use_hybrid: bool = True, profile: Profile | None = None, client=None):
         self.model = model
-        self.base_url = base_url.rstrip("/")
+        self._client, self._region = client, region
         self.use_hybrid = use_hybrid
         self.profile = profile or load_profile(DEFAULT_PROFILE)
         self.rules = EnhancedAnalyzer(self.profile)
         self.schema = build_schema(self.profile)
         self.run_id = uuid.uuid4().hex
-        self.model_digest = self.ollama_version = None  # set by check_ready
+        self.tokens = Counter()
+        self.last_request_id = None
+
+    @property
+    def client(self):
+        """Bedrock client. Credentials come from the standard AWS chain, never from this code."""
+        if self._client is None:
+            try:
+                self._client = boto3.client("bedrock-runtime", region_name=self._region, config=Config(
+                    read_timeout=REQUEST_TIMEOUT, retries={"mode": "standard", "total_max_attempts": THROTTLE_ATTEMPTS}))
+            except BotoCoreError as e:
+                raise LLMError(f"Cannot set up the AWS client: {e}") from e
+        return self._client
 
     def check_ready(self):
-        """Raise LLMError unless Ollama is up and has this exact model."""
-        try:
-            resp = requests.get(f"{self.base_url}/api/tags", timeout=10)
-            resp.raise_for_status()
-            digests = {m["name"]: m.get("digest") for m in resp.json().get("models", [])}
-            resp = requests.get(f"{self.base_url}/api/version", timeout=10)
-            resp.raise_for_status()
-            self.ollama_version = resp.json().get("version")
-        except (requests.RequestException, ValueError) as e:
-            raise LLMError(f"Cannot reach Ollama at {self.base_url}. Is 'ollama serve' running? ({e})") from e
-        wanted = self.model if ":" in self.model else f"{self.model}:latest"
-        if wanted not in digests:
-            raise LLMError(f"Model '{wanted}' is not installed. Run: ollama pull {wanted}\n"
-                           f"   Installed: {', '.join(digests) or 'none'}")
-        self.model_digest = digests[wanted]
+        """Raise LLMError unless this identity can call this model. Sends one tiny request."""
+        self._converse(messages=[{"role": "user", "content": [{"text": "ping"}]}], inferenceConfig={"maxTokens": 1})
 
     def versions(self) -> dict:
         """Everything that can change a result, so any result can be traced to its cause."""
         blank = {"title": "", "text": "", "rating": None, "date": ""}
-        prompt = [SYSTEM_PROMPT, self._build_prompt(blank), self.schema.model_json_schema(), self._options()]
+        prompt = [SYSTEM_PROMPT, self._build_prompt(blank), self._tool_config(), self._options()]
         return {
-            "model": self.model, "model_digest": self.model_digest, "ollama_version": self.ollama_version,
+            "provider": "Amazon Bedrock", "model": self.model, "region": self.client.meta.region_name,
             "profile": self.profile.name, "profile_sha256": sha256(canonical(asdict(self.profile))),
             "prompt_sha256": sha256(canonical(prompt)), "mode": "hybrid" if self.use_hybrid else "llm_only",
             "review_policy": REVIEW_POLICY, **code_version(),
@@ -173,7 +176,24 @@ class ReviewClassifier:
 
     @staticmethod
     def _options() -> dict:
-        return {"temperature": 0.1, "num_predict": MAX_OUTPUT_TOKENS}
+        return {"temperature": 0, "maxTokens": MAX_OUTPUT_TOKENS}
+
+    def _tool_config(self) -> dict:
+        """Force one tool call whose input is the classification.
+
+        Only schema keywords that the Nova documentation shows are sent. The strict
+        model still checks everything afterwards, including unknown fields.
+        """
+        schema = self.schema.model_json_schema()
+        keep = ("type", "enum", "minimum", "maximum")
+        properties = {name: {k: v for k, v in spec.items() if k in keep} for name, spec in schema["properties"].items()}
+        return {
+            "tools": [{"toolSpec": {
+                "name": TOOL_NAME, "description": "Record the classification of one product review",
+                "inputSchema": {"json": {"type": "object", "properties": properties, "required": schema["required"]}},
+            }}],
+            "toolChoice": {"tool": {"name": TOOL_NAME}},
+        }
 
     def labels(self) -> dict[str, list]:
         """Valid values for each field a reviewer can change."""
@@ -201,23 +221,34 @@ class ReviewClassifier:
             sentiments=", ".join(SENTIMENTS),
         )
 
-    def _call_llm(self, prompt: str) -> str:
-        payload = {
-            "model": self.model,
-            "system": SYSTEM_PROMPT,
-            "prompt": prompt,
-            "stream": False,
-            "format": self.schema.model_json_schema(),
-            "options": self._options(),
-        }
+    def _converse(self, **request) -> dict:
         try:
-            resp = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            return resp.json()["response"]
-        except requests.Timeout as e:
-            raise LLMError(f"LLM request timed out after {REQUEST_TIMEOUT}s") from e
-        except (requests.RequestException, ValueError, KeyError) as e:
-            raise LLMError(f"LLM request failed: {type(e).__name__}: {e}") from e
+            response = self.client.converse(modelId=self.model, **request)
+        except ClientError as e:
+            error = e.response.get("Error", {})
+            raise LLMError(f"Bedrock refused the request: {error.get('Code')}: {error.get('Message')}") from e
+        except BotoCoreError as e:
+            raise LLMError(f"Bedrock request failed: {type(e).__name__}: {e}") from e
+        usage = response.get("usage", {})
+        self.tokens.update(input=usage.get("inputTokens", 0), output=usage.get("outputTokens", 0))
+        self.last_request_id = response.get("ResponseMetadata", {}).get("RequestId")
+        return response
+
+    def _call_llm(self, prompt: str) -> str:
+        """Return the tool input as JSON text."""
+        response = self._converse(
+            system=[{"text": SYSTEM_PROMPT}],
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
+            inferenceConfig=self._options(),
+            toolConfig=self._tool_config(),
+        )
+        content = response.get("output", {}).get("message", {}).get("content", [])
+        calls = [block["toolUse"] for block in content if block.get("toolUse", {}).get("name") == TOOL_NAME]
+        if len(calls) != 1:
+            text = " ".join(block["text"] for block in content if "text" in block)
+            raise InvalidOutput(f"Invalid LLM output: expected one tool call, got {len(calls)} "
+                                f"(stop reason: {response.get('stopReason')})", text)
+        return json.dumps(calls[0]["input"], ensure_ascii=False)
 
     def _parse(self, raw: str) -> dict:
         """Validate the whole response. Nothing is repaired or guessed."""
@@ -230,8 +261,8 @@ class ReviewClassifier:
     def _ask_llm(self, review: dict) -> tuple[dict, str]:
         prompt = self._build_prompt(review)
         for attempt in range(1, MAX_ATTEMPTS + 1):
-            raw = self._call_llm(prompt)
             try:
+                raw = self._call_llm(prompt)
                 return self._parse(raw), raw
             except InvalidOutput:
                 if attempt == MAX_ATTEMPTS:
@@ -240,6 +271,7 @@ class ReviewClassifier:
     def classify(self, review: dict) -> ClassificationResult:
         """Classify one review in the shape returned by reviews.load_reviews."""
         start = perf_counter()
+        self.last_request_id = None
         rules = self.rules.analyze(review)
         base = {
             "review_id": review["id"], "title": review["title"], "text": review["text"],
@@ -259,6 +291,7 @@ class ReviewClassifier:
             overrides = self._apply_rules(llm, rules) if self.use_hybrid else []
             result = ClassificationResult(**base, status=OK, llm_confidence=confidence, rules_agree=rules_agree,
                                           overrides=overrides, raw_response=raw, **llm)
+        result.request_id = self.last_request_id
         result.processing_time_seconds = round(perf_counter() - start, 3)
         return result
 
@@ -376,7 +409,7 @@ def print_summary(results: list[ClassificationResult]):
 def main() -> int:
     use_utf8_output()
     parser = argparse.ArgumentParser(
-        description="Classify product reviews with a local LLM cross-checked by rules",
+        description="Classify product reviews with Amazon Nova on Bedrock, cross-checked by rules",
         epilog="Exit codes: 0 all ok, 1 could not run, 2 finished but some reviews are fallback or failed.")
     parser.add_argument("-i", "--input", required=True, help="Input file (CSV or JSON)")
     parser.add_argument("-o", "--output", required=True, help="Output JSON file")
@@ -384,14 +417,16 @@ def main() -> int:
                         help=f"Product profile: {', '.join(available_profiles())}, or a path to a .toml file")
     parser.add_argument("--summary", "--evaluate", action="store_true", help="Print result distributions")
     parser.add_argument("--limit", type=int, help="Limit number of reviews to process")
-    parser.add_argument("--model", default=OLLAMA_MODEL, help=f"Ollama model (default: {OLLAMA_MODEL})")
+    parser.add_argument("--model", default=BEDROCK_MODEL_ID,
+                        help=f"Bedrock model or inference profile ID (default: {BEDROCK_MODEL_ID})")
+    parser.add_argument("--region", help="AWS region (default: from your AWS configuration)")
     parser.add_argument("--no-progress", action="store_true", help="Disable progress bar")
     parser.add_argument("--no-hybrid", action="store_true", help="LLM only: no rule overrides and no fallback")
     parser.add_argument("--db", default=DEFAULT_DB, help=f"Audit log and review queue (default: {DEFAULT_DB})")
     args = parser.parse_args()
 
     try:
-        classifier = ReviewClassifier(args.model, use_hybrid=not args.no_hybrid, profile=load_profile(args.profile))
+        classifier = ReviewClassifier(args.model, args.region, use_hybrid=not args.no_hybrid, profile=load_profile(args.profile))
         reviews, info = load_reviews(args.input)
         classifier.check_ready()
     except (LLMError, OSError, ValueError) as e:
@@ -411,7 +446,8 @@ def main() -> int:
 
     print(f"Classifying {len(reviews)} reviews with {classifier.model}, profile {classifier.profile.name}")
     results = classifier.classify_batch(reviews, progress=not args.no_progress)
-    outcome = {"total_reviews": len(results), "status_counts": status_counts(results)}
+    outcome = {"total_reviews": len(results), "status_counts": status_counts(results),
+               "tokens": dict(classifier.tokens)}
     output_hash = save_results(results, args.output, {**metadata, "finished_at": now(), **outcome})
     try:
         queued = store.finish_run(classifier.run_id, [r.to_dict() for r in results], classifier.labels(),
